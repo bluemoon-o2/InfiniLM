@@ -73,7 +73,14 @@ class MambaCacheManager:
 class BlockManager:
     """Manage physical paged-cache blocks and published prefix hashes."""
 
-    def __init__(self, num_blocks: int, block_size: int, *, nsa_owner_clock=None):
+    def __init__(
+        self,
+        num_blocks: int,
+        block_size: int,
+        *,
+        nsa_owner_clock=None,
+        reserve_null_block: bool = False,
+    ):
         if num_blocks <= 0 or block_size <= 0:
             raise ValueError("num_blocks and block_size must be positive")
         self.num_blocks = num_blocks
@@ -82,7 +89,11 @@ class BlockManager:
 
         self.blocks: List[Block] = [Block(i) for i in range(num_blocks)]
         self.hash_to_block_ids: Dict[BlockHash, Set[int]] = {}
-        self.free_block_ids: deque[int] = deque(range(num_blocks))
+        if reserve_null_block and num_blocks < 2:
+            raise ValueError("KV pool needs a page in addition to its null page")
+        self.free_block_ids: deque[int] = deque(
+            range(int(reserve_null_block), num_blocks)
+        )
         self.used_block_ids: Set[int] = set()
 
     def __repr__(self) -> str:
