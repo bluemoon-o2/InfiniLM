@@ -32,6 +32,8 @@ public:
                   const layers::moe::EPConfig &ep_config,
                   std::shared_ptr<infinilm::layers::RoPE> rope);
 
+    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
+
     infinilm::runtime::Tensor forward(const infinilm::runtime::Tensor &positions,
                                       const infinilm::runtime::Tensor &hidden_states,
                                       infinilm::global_state::ForwardContext &forward_context,
@@ -40,6 +42,9 @@ public:
 
 private:
     size_t layer_idx_{0};
+    infinilm::runtime::Tensor fused_qkv_weight_;
+    infinilm::runtime::Tensor fused_qkv_scale_;
+    bool fused_qkv_ready_{false};
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> wq_a_;
     std::shared_ptr<infinilm::layers::RMSNorm> q_norm_;
     std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> wq_b_;
@@ -57,6 +62,7 @@ private:
     infinilm::weights::Weight indexer_wkv_;
     infinilm::weights::Weight indexer_wgate_;
     infinilm::weights::Weight indexer_norm_;
+    infinilm::runtime::Tensor indexer_hadamard_;
     std::shared_ptr<infinilm::layers::attention::AttentionLayer> attn_;
     std::shared_ptr<infinilm::layers::RoPE> rope_;
     infinilm::runtime::Tensor q_head_norm_weight_;

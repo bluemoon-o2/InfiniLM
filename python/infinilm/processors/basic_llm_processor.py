@@ -324,7 +324,7 @@ class BasicLLMProcessor(InfinilmProcessor):
             num_cached = req.num_local_cached_tokens
             if row >= scheduler_output.num_decode_requests:
                 # Prefill phase
-                req_tokens = req.get_input_tokens()
+                req_tokens = req.get_prefill_tokens()
                 # A chunked prefill schedules only part of the
                 # remaining prompt; past KV covers num_cached.
                 compute_end = num_cached + (
@@ -380,8 +380,15 @@ class BasicLLMProcessor(InfinilmProcessor):
             if not tables:
                 return None
             width = max(len(table) for table in tables)
+            if width == 0:
+                return None
             return self._tensor_from_list(
-                [table + [-1] * (width - len(table)) for table in tables],
+                [
+                    table
+                    if len(table) == width
+                    else table + [-1] * (width - len(table))
+                    for table in tables
+                ],
                 dtype=infinicore.int32,
             )
 

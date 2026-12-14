@@ -4,6 +4,7 @@
 #include "../../engine/distributed/communication_group.hpp"
 #include "../../execution/paged_cache_checks.hpp"
 #include "../../execution/submit.hpp"
+#include "../../layers/quantization/compressed_tensors.hpp"
 #include "../../layers/quantization/none_quantization.hpp"
 #include "../../models/models_registry.hpp"
 
@@ -65,7 +66,7 @@ infinilm::runtime::Tensor v4_broadcast_materialized(infinilm::runtime::Runtime &
 #include <iomanip>
 #include <iostream>
 #include <limits>
-#include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string_view>
 
@@ -223,28 +224,83 @@ std::array<int32_t, 1024> make_qli_metadata_host(
     return metadata;
 }
 
-static std::mutex qli_h2d_mutex;
+std::array<int32_t, 1024> make_ragged_prefill_qli_metadata(
+    const int32_t *offsets, const int32_t *key_lengths, size_t requests) {
+    // Ascend 910C QLI tiles four query tokens on each row for 64 heads.
+    // Keep each row on one core so the kernel needs no split-K merge.
+    constexpr size_t query_tile = 4;
+    constexpr size_t compressed_key_tile = 2048;
+    constexpr size_t core_count = 20;
+    constexpr size_t entry_size = 8;
+    struct Row {
+        int32_t end_request;
+        int32_t end_row;
+        int64_t cost;
+    };
+    std::vector<Row> rows;
+    int64_t remaining_cost = 0;
+    int64_t maximum_row_cost = 0;
+    for (size_t request = 0; request < requests; ++request) {
+        const auto query_count = offsets[request + 1] - offsets[request];
+        const auto key_count = key_lengths[request];
+        if (query_count <= 0 || key_count < query_count) {
+            throw std::invalid_argument("DeepSeek V4 ragged prefill needs valid causal lengths");
+        }
+        const size_t rows_in_request = (query_count + query_tile - 1) / query_tile;
+        for (size_t row = 0; row < rows_in_request; ++row) {
+            const auto query_end = std::min(static_cast<size_t>(query_count), (row + 1) * query_tile);
+            const auto compressed_keys = (key_count - query_count + query_end) / 4;
+            const auto query_rows = query_end - row * query_tile;
+            const auto whole_blocks = compressed_keys / compressed_key_tile;
+            const auto tail = compressed_keys % compressed_key_tile;
+            const int64_t cost = std::max<int64_t>(1,
+                                                   whole_blocks * qli_block_cost(query_rows, compressed_key_tile)
+                                                       + (tail ? qli_block_cost(query_rows, tail) : 0));
+            const bool last = row + 1 == rows_in_request;
+            rows.push_back({
+                static_cast<int32_t>(request + last),
+                last ? 0 : static_cast<int32_t>(row + 1),
+                cost,
+            });
+            remaining_cost += cost;
+            maximum_row_cost = std::max(maximum_row_cost, cost);
+        }
+    }
+    std::array<int32_t, 1024> metadata{};
+    size_t cursor = 0;
+    int32_t start_request = 0;
+    int32_t start_row = 0;
+    for (size_t core = 0; core < core_count && cursor < rows.size(); ++core) {
+        const auto cores_left = static_cast<int64_t>(core_count - core);
+        const auto budget = std::max(maximum_row_cost, (remaining_cost + cores_left - 1) / cores_left);
+        int64_t used = 0;
+        do {
+            used += rows[cursor++].cost;
+        } while (cursor < rows.size()
+                 && (cores_left == 1 || used + rows[cursor].cost <= budget));
+        const auto &end = rows[cursor - 1];
+        auto *entry = metadata.data() + core * entry_size;
+        entry[0] = 1;
+        entry[1] = start_request;
+        entry[2] = start_row;
+        entry[4] = end.end_request;
+        entry[5] = end.end_row;
+        start_request = end.end_request;
+        start_row = end.end_row;
+        remaining_cost -= used;
+    }
+    return metadata;
+}
 
 void refresh_qli_metadata(infinilm::runtime::Runtime &runtime,
                           infinilm::runtime::Tensor destination,
                           size_t query_length,
                           size_t key_length,
                           size_t requests = 1) {
-    auto host_storage = std::make_shared<std::array<int32_t, 1024>>(
-        make_qli_metadata_host(query_length, key_length, requests));
-    auto host_tensor = infinilm::runtime::Tensor::from_blob(
-        host_storage->data(), {host_storage->size()},
-        infinilm::runtime::DataType::kInt32,
-        infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu},
-        host_storage);
-    // Enqueue without syncStream: concurrent syncStream calls on different
-    // rank threads trigger ACL 507015. Stream ordering ensures the copy
-    // completes before subsequent kernels read the metadata.
-    // Async H2D: concurrent synchronous copies from multiple rank workers
-    // trigger ACL 507015. Stream ordering ensures correctness without sync.
-    runtime.memcpyH2D(
-        destination->data(), host_tensor->data(),
-        destination->nbytes(), /*async=*/true);
+    const auto metadata = make_qli_metadata_host(query_length, key_length, requests);
+    runtime.memcpyH2DBatch({
+        {destination->data(), metadata.data(), destination->nbytes()},
+    });
 }
 
 infinilm::runtime::Tensor make_qli_metadata(
@@ -259,10 +315,37 @@ infinilm::runtime::Tensor make_qli_metadata(
     return device_tensor;
 }
 
+// The ordinary QLI map is keyed by the number of query tokens. A packed
+// speculative batch has separate geometry even when that count equals a
+// captured single-token batch size.
+using infinilm::global_state::kDeepseekV4PackedVerifyQliKey;
+
+// Give each active QLI core an independent request span. The causal
+// boundaries come from the dynamic query offsets and key-length tensors.
+constexpr size_t kQliPerRequestLimit = 20;
+constexpr size_t kPackedDecodeQliKeyBase = kDeepseekV4PackedVerifyQliKey - kQliPerRequestLimit;
+const std::array<int32_t, 1024> &per_request_qli_schedule(size_t requests) {
+    constexpr size_t max_requests = kQliPerRequestLimit;
+    static const auto schedules = [] {
+        std::array<std::array<int32_t, 1024>, max_requests + 1> table{};
+        for (size_t batch = 1; batch <= max_requests; ++batch) {
+            for (size_t row = 0; row < batch; ++row) {
+                const size_t offset = 8 * row;
+                table[batch][offset] = 1;
+                table[batch][offset + 1] = static_cast<int32_t>(row);
+                table[batch][offset + 4] = static_cast<int32_t>(row + 1);
+            }
+        }
+        return table;
+    }();
+    return schedules.at(requests);
+}
+
 void prepare_v4_qli_metadata_before_kernels(
     const infinilm::InfinilmModel::Input &input,
     infinilm::global_state::ForwardContext &forward_context,
     const std::shared_ptr<infinilm::config::ModelConfig> &config) {
+    auto &states = forward_context.deepseek_v4_qli_metadata;
     auto &metadata = forward_context.attn_metadata;
     if (!input.input_ids || !input.input_ids.value()
         || !metadata.input_offsets || !metadata.input_offsets.value()
@@ -273,26 +356,64 @@ void prepare_v4_qli_metadata_before_kernels(
     auto &runtime = forward_context.require_runtime();
     const size_t query_rows = input.input_ids.value()->numel();
     const size_t requests = metadata.total_sequence_lengths.value()->size(0);
-    if (query_rows == 0 || query_rows == requests) {
+    if (metadata.packed_mtp_draft || query_rows == 0 || query_rows == requests) {
+        states.erase(kDeepseekV4PackedVerifyQliKey);
         return; // Decode schedules were pre-uploaded with the cache.
     }
 
-    auto offsets_cpu = metadata.input_offsets.value()->to(
-        runtime, infinilm::runtime::Device{
-                     infinilm::runtime::Device::Type::kCpu});
+    const bool use_vendor_verify_metadata = std::getenv("INFINILM_DSV4_MTP_VENDOR_METADATA") != nullptr;
+    const bool packed_host_metadata = std::getenv("INFINILM_DSV4_MTP_PACKED_VERIFY") != nullptr;
+    const bool packed_verify = (use_vendor_verify_metadata || packed_host_metadata)
+                            && input.sample_all_positions
+                            && metadata.max_query_length == 2
+                            && query_rows == 2 * requests
+                            && metadata.first_past_sequence_length.value_or(0) > 0;
+    if (packed_verify && !use_vendor_verify_metadata && runtime.isGraphRecording()) {
+        if (states.count(kDeepseekV4PackedVerifyQliKey) == 0) {
+            throw std::logic_error("packed verify graph requires prepared QLI metadata");
+        }
+        return;
+    }
+    states.erase(kDeepseekV4PackedVerifyQliKey);
+    if (packed_verify) {
+        auto state = std::make_shared<
+            infinilm::global_state::DeepseekV4QliMetadataState>();
+        if (!use_vendor_verify_metadata) {
+            // Earlier graph captures may reuse scratch addresses across batch
+            // sizes. Their replay must never overwrite a later graph's static
+            // schedule. Keep this persistent input outside the scratch pool.
+            state->tensor = infinilm::runtime::Tensor::empty_parameter(
+                runtime, {size_t{1024}}, infinilm::runtime::DataType::kInt32);
+            if (requests == 1) {
+                auto host = std::make_shared<std::array<int32_t, 1024>>();
+                state->refresh = [runtime_ptr = &runtime, tensor = state->tensor, host](
+                                     size_t key_length) mutable {
+                    *host = make_qli_metadata_host(2, key_length, 1);
+                    runtime_ptr->memcpyH2D(tensor->data(), host->data(), tensor->nbytes());
+                };
+                state->refresh(metadata.max_sequence_length);
+            } else {
+                // The graph owns this buffer. Only query offsets and key lengths
+                // change on replay. The per-request core assignment is constant.
+                const auto &schedule = per_request_qli_schedule(requests);
+                runtime.memcpyH2D(state->tensor->data(), schedule.data(), state->tensor->nbytes());
+            }
+        }
+        states.emplace(kDeepseekV4PackedVerifyQliKey, std::move(state));
+        return;
+    }
+
+    const auto cpu = infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu};
+    const auto offsets_cpu = metadata.host_input_offsets
+                               ? metadata.host_input_offsets
+                               : metadata.input_offsets.value()->to(runtime, cpu);
     const auto *offsets = reinterpret_cast<const int32_t *>(offsets_cpu->data());
-    auto indices_storage = std::make_shared<std::vector<int64_t>>();
-    indices_storage->reserve(requests);
+    std::vector<int64_t> indices(requests);
     for (size_t row = 0; row < requests; ++row) {
-        indices_storage->push_back(
-            static_cast<int64_t>(offsets[row + 1] - 1));
+        indices[row] = static_cast<int64_t>(offsets[row + 1] - 1);
     }
     auto indices_device = infinilm::runtime::Tensor::empty(
         runtime, {requests}, infinilm::runtime::DataType::kInt64);
-    runtime.memcpyH2D(
-        indices_device->data(), indices_storage->data(),
-        requests * sizeof(int64_t), /*async=*/true);
-    metadata.last_token_ids = std::move(indices_device);
 
     const size_t max_query = metadata.max_query_length != 0
                                ? metadata.max_query_length
@@ -300,13 +421,59 @@ void prepare_v4_qli_metadata_before_kernels(
     const size_t max_kv = metadata.max_sequence_length != 0
                             ? metadata.max_sequence_length
                             : max_query;
-    auto &states = forward_context.deepseek_v4_qli_metadata;
+    // Compute the causal prefix once for all ratio-4 layers. A prompt
+    // chunk can start at a nonzero position and rows can have unequal sizes.
+    constexpr size_t topk = 512;
+    if (!input.target_hidden_states && !input.sample_all_positions
+        && runtime.device().type() == infinilm::runtime::Device::Type::kAscend
+        && metadata.host_total_sequence_lengths && metadata.host_input_offsets
+        && max_kv / 4 <= topk && config->get_or<size_t>("index_topk", 0) == topk
+        && std::getenv("INFINILM_DSV4_EXHAUSTIVE_PREFILL")) {
+        const auto *lengths = reinterpret_cast<const int32_t *>(metadata.host_total_sequence_lengths->data());
+        std::vector<int32_t> rows(query_rows * topk, -1);
+        for (size_t r = 0; r < requests; ++r) {
+            const int32_t begin = offsets[r], end = offsets[r + 1];
+            if (begin < 0 || end <= begin || static_cast<size_t>(end) > query_rows
+                || lengths[r] < end - begin || static_cast<size_t>(lengths[r]) / 4 > topk) {
+                throw std::invalid_argument("inconsistent DeepSeek V4 prefill lengths");
+            }
+            for (int32_t i = begin; i < end; ++i) {
+                auto first = rows.begin() + static_cast<size_t>(i) * topk;
+                std::iota(first, first + (lengths[r] - (end - i - 1)) / 4, 0);
+            }
+        }
+        auto keys = infinilm::runtime::Tensor::empty(runtime, {query_rows, 1, topk}, infinilm::runtime::DataType::kInt32);
+        runtime.memcpyH2DBatch({
+            {indices_device->data(), indices.data(), indices_device->nbytes()},
+            {keys->data(), rows.data(), keys->nbytes()},
+        });
+        metadata.exhaustive_indices = std::move(keys);
+        metadata.last_token_ids = std::move(indices_device);
+        return;
+    }
     auto state = std::make_shared<
         infinilm::global_state::DeepseekV4QliMetadataState>();
     // Vendor metadata for a packed B x q prefill matches the single-sequence
     // q-row schedule, with its final batch field replaced by B.
-    state->tensor = make_qli_metadata(
-        runtime, max_query, max_kv, requests);
+    const auto host_qli = [&] {
+        if (requests > 1 && std::getenv("INFINILM_DSV4_BALANCED_PREFILL_QLI") != nullptr) {
+            const auto totals_cpu = metadata.host_total_sequence_lengths
+                                      ? metadata.host_total_sequence_lengths
+                                      : metadata.total_sequence_lengths.value()->to(runtime, cpu);
+            const auto *keys = reinterpret_cast<const int32_t *>(totals_cpu->data());
+            return make_ragged_prefill_qli_metadata(offsets, keys, requests);
+        }
+        return make_qli_metadata_host(max_query, max_kv, requests);
+    }();
+    state->tensor = infinilm::runtime::Tensor::empty(
+        runtime, {host_qli.size()}, infinilm::runtime::DataType::kInt32);
+    // The prefill indices and QLI schedule share one completed upload.
+    // Both source buffers remain in scope until the device has read them.
+    runtime.memcpyH2DBatch({
+        {indices_device->data(), indices.data(), indices_device->nbytes()},
+        {state->tensor->data(), host_qli.data(), state->tensor->nbytes()},
+    });
+    metadata.last_token_ids = std::move(indices_device);
     state->query_length = query_rows;
     state->last_key_length = metadata.first_total_sequence_length.value_or(
         max_kv);
@@ -342,6 +509,45 @@ rms_norm_dynamic_quant(infinilm::runtime::Runtime &runtime,
         infini::ops::RmsNormDynamicQuant::DefaultConfig(runtime.device().type()),
         packed, packed2, scale, scale2, flat, gamma, epsilon);
     return {packed, scale->view({rows, 1})};
+}
+
+std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor, infinilm::runtime::Tensor>
+normalize_attention_input(infinilm::runtime::Runtime &runtime,
+                          const infinilm::runtime::Tensor &input,
+                          const infinilm::layers::RMSNorm &norm) {
+    const size_t width = input->shape().back();
+    const size_t rows = input->numel() / width;
+    auto packed = infinilm::runtime::Tensor::empty(
+        runtime, {rows, width}, infinilm::runtime::DataType::kInt8);
+    auto scale = infinilm::runtime::Tensor::empty(
+        runtime, {rows, 1}, infinilm::runtime::DataType::kFloat32);
+
+    const auto device_type = runtime.device().type();
+    const auto gamma = norm.weight();
+    static const bool fuse = [] {
+        const char *value = std::getenv("INFINILM_DSV4_FUSED_NORM_INT8");
+        return value && std::string_view(value) == "1";
+    }();
+    const auto dtype = input->dtype();
+    if (fuse && device_type == infinilm::runtime::Device::Type::kAscend
+        && rows > 0 && rows <= 32 && width <= 4096 && width % 32 == 0
+        && (dtype == infinilm::runtime::DataType::kBFloat16
+            || dtype == infinilm::runtime::DataType::kFloat16)
+        && dtype == gamma->dtype() && input->is_contiguous() && gamma->is_contiguous()) {
+        auto normalized = infinilm::runtime::Tensor::empty(runtime, input->shape(), dtype);
+        infinilm::execution::submit<infini::ops::RmsNormTokenQuantI8>(
+            runtime, infini::ops::RmsNormTokenQuantI8::DefaultConfig(device_type),
+            input->view({rows, width}), gamma, normalized->view({rows, width}),
+            packed, scale, norm.eps());
+        return {normalized, packed, scale};
+    }
+
+    // Preserve normalized activations for the BF16 compressor and indexer.
+    auto normalized = norm.forward(runtime, input);
+    infinilm::execution::submit<infini::ops::PerChannelQuantI8>(
+        runtime, infini::ops::PerChannelQuantI8::DefaultConfig(device_type),
+        normalized->view({rows, width}), packed, scale);
+    return {normalized, packed, scale};
 }
 
 std::shared_ptr<infinilm::layers::RoPE> make_deepseek_v4_rope(
@@ -494,13 +700,32 @@ void apply_v4_partial_rope(
         static_cast<int64_t>(head_dim));
 }
 
+infinilm::runtime::Tensor shared_kv_view(const infinilm::runtime::Tensor &cache) {
+    return cache->ndim() == 4 ? cache : cache->narrow({{0, 0, 1}})->squeeze(0);
+}
+
 void update_shared_kv_cache(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &kv,
     infinilm::runtime::Tensor &cache,
-    const infinilm::runtime::Tensor &slot_mapping) {
-    if (!cache || cache->ndim() != 5 || cache->size(0) != 2) {
+    const infinilm::runtime::Tensor &slot_mapping,
+    bool masked_slots = false) {
+    if (!cache || (cache->ndim() != 4 && (cache->ndim() != 5 || cache->size(0) != 2))) {
         throw std::invalid_argument("DeepseekV4 sliding-window cache is invalid");
+    }
+    if (cache->ndim() == 4) {
+        const size_t tokens = slot_mapping->size(0);
+        if (tokens != 0) {
+            const size_t heads = cache->size(2);
+            const size_t head_dim = cache->size(3);
+            using Scatter = infini::ops::ScatterNdUpdateV2;
+            infinilm::execution::submit<Scatter>(
+                runtime, Scatter::DefaultConfig(runtime.device().type()),
+                cache->view({cache->size(0) * cache->size(1), heads, head_dim}),
+                slot_mapping->view({tokens, 1}), kv->view({tokens, heads, head_dim}));
+            INFINILM_TRACE_OP(PagedCaching, cache);
+        }
+        return;
     }
     auto k_cache = cache->narrow({{0, 0, 1}})->squeeze(0);
     auto v_cache = cache->narrow({{0, 1, 1}})->squeeze(0);
@@ -513,7 +738,10 @@ void update_shared_kv_cache(
         nullptr, {1}, infinilm::runtime::DataType::kFloat32, runtime.device()};
     infinilm::execution::submit<infini::ops::ReshapeAndCacheFlash>(
         runtime, infinilm::execution::RecordingPolicy::AllowHostReplay, *config,
-        kv, kv, slot_mapping, scale, scale, std::string{"auto"},
+        kv, kv, slot_mapping, scale, scale,
+        std::string{masked_slots && runtime.device().type() == infinilm::runtime::Device::Type::kAscend
+                        ? "auto_masked"
+                        : "auto"},
         k_cache, v_cache);
     INFINILM_TRACE_OP(PagedCaching, k_cache);
 }
@@ -540,8 +768,9 @@ infinilm::runtime::Tensor sparse_shared_kv_attention(
         throw std::invalid_argument("DeepseekV4 sliding-window cache is missing");
     }
     auto &cache = forward_context.kv_cache_vec[index];
-    update_shared_kv_cache(runtime, kv, cache, *metadata.slot_mapping);
-    auto ori_kv = cache->narrow({{0, 0, 1}})->squeeze(0);
+    update_shared_kv_cache(runtime, kv, cache, *metadata.slot_mapping,
+                           metadata.masked_kv_slots);
+    auto ori_kv = shared_kv_view(cache);
     const size_t past = metadata.first_past_sequence_length.value_or(0);
     const size_t block_size = ori_kv->size(1);
     const size_t max_query = metadata.max_query_length != 0
@@ -564,7 +793,12 @@ infinilm::runtime::Tensor sparse_shared_kv_attention(
                              ->contiguous(runtime);
     const bool packed_decode = requests > 1 && query->size(0) == requests;
     const bool prefill_cu_seqlens = requests > 1 ? !packed_decode : past == 0;
-    auto cu_seqlens_ori_kv = prefill_cu_seqlens
+    const bool packed_verify = forward_context.deepseek_v4_qli_metadata.count(kDeepseekV4PackedVerifyQliKey) != 0;
+    const bool packed_decode_layout = metadata.packed_mtp_draft
+                                   || (packed_verify
+                                       && (std::getenv("INFINILM_DSV4_MTP_VENDOR_METADATA") != nullptr
+                                           || std::getenv("INFINILM_DSV4_MTP_PACKED_SAS_DECODE") != nullptr));
+    auto cu_seqlens_ori_kv = !packed_decode_layout && prefill_cu_seqlens
                                ? *metadata.input_offsets
                                : empty_i32;
     // The vendor decode contract derives query lengths from cu_seqlens_q and
@@ -613,13 +847,73 @@ infinilm::runtime::Tensor sparse_shared_kv_attention(
     return output;
 }
 
+infinilm::runtime::Tensor make_indexer_hadamard(
+    infinilm::runtime::Runtime &runtime, size_t width) {
+    if (width == 0 || (width & (width - 1)) != 0) {
+        throw std::invalid_argument("DeepseekV4 indexer Hadamard width must be a power of two");
+    }
+    std::vector<uint16_t> entries(width * width);
+    entries.front() = uint16_t{0x3f80};
+    for (size_t dim = 1; dim < width; dim *= 2) {
+        for (size_t row = 0; row < dim; ++row) {
+            for (size_t column = 0; column < dim; ++column) {
+                const auto value = entries[row * width + column];
+                entries[row * width + dim + column] = value;
+                entries[(dim + row) * width + column] = value;
+                entries[(dim + row) * width + dim + column] = value ^ uint16_t{0x8000};
+            }
+        }
+    }
+    auto matrix = infinilm::runtime::Tensor::empty_parameter(
+        runtime, {width, width}, infinilm::runtime::DataType::kBFloat16);
+    runtime.memcpyH2DBatch({{matrix->data(), entries.data(), matrix->nbytes()}});
+    return matrix;
+}
+
+infinilm::runtime::Tensor scale_indexer_input(
+    infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &input,
+    double scale) {
+    auto output = infinilm::runtime::Tensor::empty(runtime, input->shape(), input->dtype());
+    using Scale = infini::ops::Mul;
+    infinilm::execution::submit<Scale>(
+        runtime, Scale::DefaultConfig(runtime.device().type()), input, scale, output);
+    return output;
+}
+
+infinilm::runtime::Tensor rotate_indexer_input(
+    infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &input,
+    const infinilm::runtime::Tensor &hadamard) {
+    auto projected = infinilm::layers::linear::dense_projection(
+        runtime, input, hadamard, std::nullopt);
+    return scale_indexer_input(runtime, projected, 1.0 / std::sqrt(input->shape().back()));
+}
+
+void quantize_indexer_input(
+    infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &input,
+    const infinilm::runtime::Tensor &packed, const infinilm::runtime::Tensor &scale,
+    bool vendor_quant) {
+    const auto device = runtime.device().type();
+    if (vendor_quant) {
+        using DynamicQuant = infini::ops::DynamicQuantI8;
+        infinilm::execution::submit<DynamicQuant>(
+            runtime, DynamicQuant::DefaultConfig(device),
+            input, packed, scale->view({input->size(0)}));
+    } else {
+        using TokenQuant = infini::ops::PerChannelQuantI8;
+        infinilm::execution::submit<TokenQuant>(
+            runtime, TokenQuant::DefaultConfig(device), input, packed, scale);
+    }
+}
+
+template <class ProjectQuery, class ProjectWeights>
 infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &query,
     const infinilm::runtime::Tensor &kv,
     const infinilm::runtime::Tensor &hidden_states,
-    const infinilm::runtime::Tensor &indexer_query,
-    const infinilm::runtime::Tensor &indexer_weights,
+    const ProjectQuery &project_query,
+    const ProjectWeights &project_weights,
+    const infinilm::runtime::Tensor &indexer_hadamard,
     size_t layer_idx,
     size_t local_heads,
     size_t head_dim,
@@ -637,7 +931,8 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
     const infinilm::runtime::Tensor &indexer_wgate,
     const infinilm::runtime::Tensor &indexer_norm,
     const std::shared_ptr<infinilm::layers::RoPE> &rope,
-    infinilm::global_state::ForwardContext &forward_context) {
+    infinilm::global_state::ForwardContext &forward_context, bool shared_kv_written,
+    const std::function<void(const std::function<void()> &)> &parallel_projection) {
     if (compress_ratio != 4 && compress_ratio != 128) {
         throw std::invalid_argument("DeepseekV4 compressed attention requires ratio 4 or 128");
     }
@@ -673,18 +968,20 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
     if (!ori_cache_storage || !cmp_cache_storage || !state_cache) {
         throw std::invalid_argument("DeepseekV4 compressed attention cache is missing");
     }
-    update_shared_kv_cache(
-        runtime, kv, ori_cache_storage, *metadata.slot_mapping);
-    auto ori_kv = ori_cache_storage->narrow({{0, 0, 1}})->squeeze(0);
-    auto cmp_kv = cmp_cache_storage->narrow({{0, 0, 1}})->squeeze(0);
+    if (!shared_kv_written) {
+        update_shared_kv_cache(runtime, kv, ori_cache_storage, *metadata.slot_mapping);
+    }
+    auto ori_kv = shared_kv_view(ori_cache_storage);
+    auto cmp_kv = shared_kv_view(cmp_cache_storage);
     const size_t block_size = cmp_kv->size(1);
     const auto &exact_rows = compress_ratio == 4
                                ? metadata.compressed_rows_ratio4
                                : metadata.compressed_rows_ratio128;
-    // Compressor tiles from the input shape even when the current step only
-    // fills partial groups. Its state writes precede the conditional scatter.
+    // The vendor op tiles from the input shape and needs this output capacity,
+    // including steps that update state without finishing a compression group.
+    const size_t tokens = parallel_projection ? hidden_states->size(1) : query->size(0);
     const size_t rows = std::max<size_t>(
-        1, std::min(query->size(0), query->size(0) / compress_ratio + requests));
+        1, std::min(tokens, tokens / compress_ratio + requests));
     const bool skip_compressed_scatter = exact_rows.has_value() && exact_rows.value() == 0;
     if (!rope || !rope->interleaved_cos_cache()
         || !rope->interleaved_sin_cache()) {
@@ -728,26 +1025,50 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
         || compressor_wkv->size(0) != compressor_wgate->size(0)) {
         throw std::invalid_argument("DeepseekV4 compressor projection shape is invalid");
     }
+    const bool exhaustive = compress_ratio == 4 && metadata.exhaustive_indices;
+    const bool pipeline_indexer = compress_ratio == 4 && shared_kv_written
+                               && indexer_hadamard && !skip_compressed_scatter
+                               && std::getenv("INFINILM_DSV4_INDEXER_AUX_STREAM") != nullptr;
+    infinilm::runtime::Tensor indexer_query, indexer_weights;
     auto compressed_kv = infinilm::runtime::Tensor::empty(
-        runtime, {rows, head_dim}, query->dtype());
+        runtime, {rows, head_dim}, parallel_projection ? hidden_states->dtype() : query->dtype());
     auto flat_hidden = hidden_states->view(
         {hidden_states->numel() / hidden_states->shape().back(),
          hidden_states->shape().back()});
-    infinilm::execution::submit<infini::ops::Compressor>(
-        runtime, infini::ops::Compressor::DefaultConfig(runtime.device().type()),
-        compressed_kv, state_cache, flat_hidden, compressor_wkv,
-        compressor_wgate, compressor_ape, compressor_norm,
-        compress_sin->view({rows, rope->rotary_dim()}),
-        compress_cos->view({rows, rope->rotary_dim()}),
-        state_block_table, *metadata.input_offsets,
-        *metadata.past_sequence_lengths,
-        static_cast<int64_t>(rope->rotary_dim()),
-        static_cast<int64_t>(compress_ratio), static_cast<int64_t>(coff),
-        1e-6, int64_t{2}, int64_t{1});
-    if (!skip_compressed_scatter) {
-        infinilm::execution::submit<infini::ops::ScatterNdUpdateV2>(
-            runtime, infini::ops::ScatterNdUpdateV2::DefaultConfig(runtime.device().type()),
-            cmp_kv, compress_slots, compressed_kv);
+    const auto compress_main = [&] {
+        infinilm::execution::submit<infini::ops::Compressor>(
+            runtime, infini::ops::Compressor::DefaultConfig(runtime.device().type()),
+            compressed_kv, state_cache, flat_hidden, compressor_wkv,
+            compressor_wgate, compressor_ape, compressor_norm,
+            compress_sin->view({rows, rope->rotary_dim()}),
+            compress_cos->view({rows, rope->rotary_dim()}),
+            state_block_table, *metadata.input_offsets,
+            *metadata.past_sequence_lengths,
+            static_cast<int64_t>(rope->rotary_dim()),
+            static_cast<int64_t>(compress_ratio), static_cast<int64_t>(coff),
+            1e-6, int64_t{2}, int64_t{1});
+    };
+    const auto scatter_main = [&] {
+        if (!skip_compressed_scatter) {
+            infinilm::execution::submit<infini::ops::ScatterNdUpdateV2>(
+                runtime, infini::ops::ScatterNdUpdateV2::DefaultConfig(runtime.device().type()),
+                cmp_kv, compress_slots, compressed_kv);
+        }
+    };
+    if (parallel_projection) {
+        // The compressor reads hidden states, not projected queries or sliding
+        // KV. Both writes must finish before attention reads the two caches.
+        parallel_projection([&] {
+            compress_main();
+            scatter_main();
+        });
+    } else if (!pipeline_indexer) {
+        compress_main();
+        scatter_main();
+    }
+    if (compress_ratio == 4 && !pipeline_indexer && !exhaustive) {
+        indexer_query = project_query();
+        indexer_weights = project_weights();
     }
 
     auto empty_i32 = infinilm::runtime::Tensor::empty(
@@ -761,7 +1082,11 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
     const bool prefill_cu_seqlens = requests > 1
                                       ? !packed_decode
                                       : metadata.first_past_sequence_length.value_or(0) == 0;
-    auto cu_seqlens_ori_kv = prefill_cu_seqlens
+    const bool packed_verify = forward_context.deepseek_v4_qli_metadata.count(kDeepseekV4PackedVerifyQliKey) != 0;
+    const bool packed_decode_layout = packed_verify
+                                   && (std::getenv("INFINILM_DSV4_MTP_VENDOR_METADATA") != nullptr
+                                       || std::getenv("INFINILM_DSV4_MTP_PACKED_SAS_DECODE") != nullptr);
+    auto cu_seqlens_ori_kv = !packed_decode_layout && prefill_cu_seqlens
                                ? *metadata.input_offsets
                                : empty_i32;
     const auto &seqused_q = static_cast<const infinilm::runtime::Tensor &>(empty_i32);
@@ -780,14 +1105,10 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
             cache_index(layer_idx, CacheSlot::IndexerKey));
         auto &indexer_scale_cache = forward_context.kv_cache_vec.at(
             cache_index(layer_idx, CacheSlot::IndexerScale));
-        if (!indexer_query || !indexer_weights || !indexer_state_cache
+        if (!indexer_state_cache
             || !indexer_key_cache || !indexer_scale_cache
             || !indexer_ape || !indexer_wkv || !indexer_wgate || !indexer_norm) {
             throw std::invalid_argument("DeepseekV4 ratio-4 indexer state is incomplete");
-        }
-        if (indexer_query->shape() != infinilm::runtime::Shape{query->size(0), indexer_heads, indexer_head_dim}
-            || indexer_weights->shape() != infinilm::runtime::Shape{query->size(0), indexer_heads}) {
-            throw std::invalid_argument("DeepseekV4 indexer query shape is invalid");
         }
         const size_t indexer_coff = indexer_wkv->size(0) / indexer_head_dim;
         if ((indexer_coff != 1 && indexer_coff != 2)
@@ -796,181 +1117,276 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
         }
         auto indexer_kv = infinilm::runtime::Tensor::empty(
             runtime, {rows, indexer_head_dim}, query->dtype());
-        infinilm::execution::submit<infini::ops::Compressor>(
-            runtime, infini::ops::Compressor::DefaultConfig(runtime.device().type()),
-            indexer_kv, indexer_state_cache, flat_hidden, indexer_wkv,
-            indexer_wgate, indexer_ape, indexer_norm,
-            compress_sin->view({rows, rope->rotary_dim()}),
-            compress_cos->view({rows, rope->rotary_dim()}),
-            state_block_table, *metadata.input_offsets,
-            *metadata.past_sequence_lengths,
-            static_cast<int64_t>(rope->rotary_dim()),
-            static_cast<int64_t>(compress_ratio), static_cast<int64_t>(indexer_coff),
-            1e-6, int64_t{2}, int64_t{1});
-
-        auto indexer_query_flat = indexer_query->view(
-            {query->size(0) * indexer_heads, indexer_head_dim});
+        const auto device = runtime.device().type();
+        const bool vendor_quant = static_cast<bool>(indexer_hadamard);
         auto indexer_query_i8_flat = infinilm::runtime::Tensor::empty(
-            runtime, indexer_query_flat->shape(), infinilm::runtime::DataType::kInt8);
-        auto indexer_query_scale_f32 = infinilm::runtime::Tensor::empty(
-            runtime, {query->size(0) * indexer_heads, 1},
-            infinilm::runtime::DataType::kFloat32);
-        infinilm::execution::submit<infini::ops::PerChannelQuantI8>(
-            runtime, infini::ops::PerChannelQuantI8::DefaultConfig(runtime.device().type()),
-            indexer_query_flat, indexer_query_i8_flat, indexer_query_scale_f32);
+            runtime, {query->size(0) * indexer_heads, indexer_head_dim}, infinilm::runtime::DataType::kInt8);
         auto indexer_query_scale_f16 = infinilm::runtime::Tensor::empty(
-            runtime, indexer_query_scale_f32->shape(),
-            infinilm::runtime::DataType::kFloat16);
-        infinilm::execution::submit<infini::ops::Cast>(
-            runtime, infini::ops::Cast::DefaultConfig(runtime.device().type()),
-            indexer_query_scale_f32, indexer_query_scale_f16);
+            runtime, {query->size(0) * indexer_heads, 1}, infinilm::runtime::DataType::kFloat16);
+        infinilm::runtime::Tensor indexer_weight_input, query_input;
 
-        auto indexer_key_i8 = infinilm::runtime::Tensor::empty(
-            runtime, indexer_kv->shape(), infinilm::runtime::DataType::kInt8);
-        auto indexer_key_scale_f32 = infinilm::runtime::Tensor::empty(
-            runtime, {rows, 1}, infinilm::runtime::DataType::kFloat32);
-        if (!skip_compressed_scatter) {
-            infinilm::execution::submit<infini::ops::PerChannelQuantI8>(
-                runtime, infini::ops::PerChannelQuantI8::DefaultConfig(runtime.device().type()),
-                indexer_kv, indexer_key_i8, indexer_key_scale_f32);
+        auto indexer_key = indexer_kv;
+        const auto prepare_keys = [&] {
+            infinilm::execution::submit<infini::ops::Compressor>(
+                runtime, infini::ops::Compressor::DefaultConfig(runtime.device().type()),
+                indexer_kv, indexer_state_cache, flat_hidden, indexer_wkv,
+                indexer_wgate, indexer_ape, indexer_norm,
+                compress_sin->view({rows, rope->rotary_dim()}),
+                compress_cos->view({rows, rope->rotary_dim()}),
+                state_block_table, *metadata.input_offsets,
+                *metadata.past_sequence_lengths,
+                static_cast<int64_t>(rope->rotary_dim()),
+                static_cast<int64_t>(compress_ratio), static_cast<int64_t>(indexer_coff),
+                1e-6, int64_t{2}, int64_t{1});
+
+            if (vendor_quant && !skip_compressed_scatter) {
+                indexer_key = rotate_indexer_input(runtime, indexer_kv, indexer_hadamard);
+            }
+        };
+        if (!pipeline_indexer) {
+            prepare_keys();
         }
-        auto indexer_key_scale_f16 = infinilm::runtime::Tensor::empty(
-            runtime, indexer_key_scale_f32->shape(),
-            infinilm::runtime::DataType::kFloat16);
-        if (!skip_compressed_scatter) {
+        const auto rotate_queries = [&] {
+            if (pipeline_indexer) {
+                indexer_query = project_query();
+            }
+            if (!indexer_query || indexer_query->shape() != infinilm::runtime::Shape{query->size(0), indexer_heads, indexer_head_dim}) {
+                throw std::invalid_argument("DeepseekV4 indexer query shape is invalid");
+            }
+            query_input = indexer_query->view({query->size(0) * indexer_heads, indexer_head_dim});
+            if (vendor_quant) {
+                query_input = rotate_indexer_input(runtime, query_input, indexer_hadamard);
+            }
+        };
+        const auto process_weights = [&] {
+            if (!indexer_weights || indexer_weights->shape() != infinilm::runtime::Shape{query->size(0), indexer_heads}) {
+                throw std::invalid_argument("DeepseekV4 indexer weight shape is invalid");
+            }
+            indexer_weight_input = vendor_quant
+                                     ? scale_indexer_input(runtime, indexer_weights, 1.0 / std::sqrt(static_cast<double>(indexer_heads * indexer_head_dim)))
+                                     : indexer_weights;
+        };
+        const auto quantize_queries = [&] {
+            auto scale = infinilm::runtime::Tensor::empty(
+                runtime, indexer_query_scale_f16->shape(), infinilm::runtime::DataType::kFloat32);
+            quantize_indexer_input(
+                runtime, query_input, indexer_query_i8_flat, scale, vendor_quant);
+            infinilm::execution::submit<infini::ops::Cast>(
+                runtime, infini::ops::Cast::DefaultConfig(device),
+                scale, indexer_query_scale_f16);
+        };
+
+        const auto update_keys = [&] {
+            if (skip_compressed_scatter) {
+                return;
+            }
+            auto key_i8 = infinilm::runtime::Tensor::empty(
+                runtime, indexer_key->shape(), infinilm::runtime::DataType::kInt8);
+            auto scale_f32 = infinilm::runtime::Tensor::empty(
+                runtime, {rows, 1}, infinilm::runtime::DataType::kFloat32);
+            auto scale_f16 = infinilm::runtime::Tensor::empty(
+                runtime, scale_f32->shape(), infinilm::runtime::DataType::kFloat16);
+            quantize_indexer_input(runtime, indexer_key, key_i8, scale_f32, vendor_quant);
+            infinilm::execution::submit<infini::ops::Cast>(
+                runtime, infini::ops::Cast::DefaultConfig(device), scale_f32, scale_f16);
+            const auto scatter_config = infini::ops::ScatterNdUpdateV2::DefaultConfig(device);
+            infinilm::execution::submit<infini::ops::ScatterNdUpdateV2>(
+                runtime, scatter_config, indexer_key_cache, compress_slots, key_i8);
+            infinilm::execution::submit<infini::ops::ScatterNdUpdateV2>(
+                runtime, scatter_config, indexer_scale_cache, compress_slots, scale_f16);
+        };
+
+        const auto write_index = [&] {
+            prepare_keys();
+            update_keys();
+        };
+        const auto write_compressed = [&] {
+            compress_main();
+            scatter_main();
+        };
+        if (exhaustive) {
+            // Future steps can still need both caches after the top-k boundary.
+            if (pipeline_indexer) {
+                runtime.recordGraphParallelBranches(write_index, write_compressed);
+            } else {
+                update_keys();
+            }
+            compressed_sparse_indices = metadata.exhaustive_indices;
+        } else {
+            const auto prepare_queries = [&] {
+                rotate_queries();
+                if (pipeline_indexer) {
+                    indexer_weights = project_weights();
+                }
+                process_weights();
+                quantize_queries();
+            };
+            if (pipeline_indexer) {
+                // QLI needs the new index keys, but the query projection and
+                // quantization can run before those writes finish.
+                runtime.recordGraphParallelBranches(write_index, prepare_queries);
+            } else if (vendor_quant && runtime.isGraphRecording() && !skip_compressed_scatter
+                       && std::getenv("INFINILM_DSV4_INDEXER_AUX_STREAM") != nullptr) {
+                runtime.recordGraphParallelBranches(update_keys, prepare_queries);
+            } else {
+                prepare_queries();
+                update_keys();
+            }
+
+            auto indexer_weights_f16 = infinilm::runtime::Tensor::empty(
+                runtime, indexer_weights->shape(), infinilm::runtime::DataType::kFloat16);
             infinilm::execution::submit<infini::ops::Cast>(
                 runtime, infini::ops::Cast::DefaultConfig(runtime.device().type()),
-                indexer_key_scale_f32, indexer_key_scale_f16);
-        }
-        if (!skip_compressed_scatter) {
-            infinilm::execution::submit<infini::ops::ScatterNdUpdateV2>(
-                runtime, infini::ops::ScatterNdUpdateV2::DefaultConfig(runtime.device().type()),
-                indexer_key_cache, compress_slots, indexer_key_i8);
-        }
-        if (!skip_compressed_scatter) {
-            infinilm::execution::submit<infini::ops::ScatterNdUpdateV2>(
-                runtime, infini::ops::ScatterNdUpdateV2::DefaultConfig(runtime.device().type()),
-                indexer_scale_cache, compress_slots, indexer_key_scale_f16);
-        }
-
-        auto indexer_weights_f16 = infinilm::runtime::Tensor::empty(
-            runtime, indexer_weights->shape(), infinilm::runtime::DataType::kFloat16);
-        infinilm::execution::submit<infini::ops::Cast>(
-            runtime, infini::ops::Cast::DefaultConfig(runtime.device().type()),
-            indexer_weights, indexer_weights_f16);
-        infinilm::runtime::Tensor qli_metadata;
-        if (requests == 1) {
-            const size_t qli_key_length = metadata.first_total_sequence_length.value_or(max_kv);
-            auto &qli_states = forward_context.deepseek_v4_qli_metadata;
-            // All ratio-4 layers share identical QLI scheduling geometry. A
-            // single stable buffer also lets graph replay refresh it once pe
-            // decode step.
-            // Key the shared schedule by query rows: each captured decode
-            // batch size needs its own host-side scheduling geometry.
-            auto [qli_state_it, inserted] = qli_states.try_emplace(
-                query->size(0),
-                std::make_shared<
-                    infinilm::global_state::DeepseekV4QliMetadataState>());
-            auto qli_state = qli_state_it->second;
-            qli_state->query_length = query->size(0);
-            const size_t scheduled_query_length = std::getenv("INFINILM_QLI_QUERY1") != nullptr
-                                                    ? 1
-                                                    : qli_state->query_length;
-            if (inserted) {
-                qli_state->tensor = make_qli_metadata(
-                    runtime, scheduled_query_length, qli_key_length,
-                    requests);
-                qli_state->refresh =
-                    [runtime_ptr = &runtime,
-                     tensor = qli_state->tensor,
-                     query_length = scheduled_query_length,
-                     requests](
-                        size_t key_length) {
-                        refresh_qli_metadata(
-                            *runtime_ptr, tensor, query_length, key_length,
-                            requests);
-                    };
-            } else if (!qli_state->pre_uploaded
-                       && qli_state->last_key_length != qli_key_length
-                       && runtime.graphCaptureState()
-                              == infinilm::execution::graph::GraphManager::
-                                  CaptureState::kInactive) {
-                // Only refresh when geometry actually changes. Repeated H2D
-                // copies from concurrent rank workers trigger ACL 507015.
-                qli_state->refresh(qli_key_length);
-                qli_state->last_key_length = qli_key_length;
+                indexer_weight_input, indexer_weights_f16);
+            auto vendor_qli = [&] {
+                auto result = infinilm::runtime::Tensor::empty(
+                    runtime, {size_t{1024}}, infinilm::runtime::DataType::kInt32);
+                infinilm::execution::submit<
+                    infini::ops::VllmQuantLightningIndexerMetadata>(
+                    runtime,
+                    infini::ops::VllmQuantLightningIndexerMetadata::DefaultConfig(
+                        runtime.device().type()),
+                    result, query_lengths, *metadata.total_sequence_lengths,
+                    static_cast<int64_t>(indexer_heads), int64_t{1},
+                    static_cast<int64_t>(indexer_head_dim), int64_t{0}, int64_t{0},
+                    static_cast<int64_t>(requests),
+                    static_cast<int64_t>(packed_decode ? 1 : max_query),
+                    static_cast<int64_t>(max_kv), std::string{"TND"},
+                    std::string{"PA_BSND"}, static_cast<int64_t>(index_topk),
+                    int64_t{3}, std::numeric_limits<int64_t>::max(),
+                    std::numeric_limits<int64_t>::max(), int64_t{4});
+                return result;
+            };
+            infinilm::runtime::Tensor qli_metadata;
+            if (packed_verify) {
+                // Same cumulative Q offsets, actual key lengths and shared QLI
+                // schedule as vLLM Ascend decode.
+                auto &state = forward_context.deepseek_v4_qli_metadata.at(kDeepseekV4PackedVerifyQliKey);
+                if (!state->tensor) {
+                    state->tensor = vendor_qli();
+                }
+                qli_metadata = state->tensor;
+            } else if (packed_decode && requests <= kQliPerRequestLimit
+                       && std::getenv("INFINILM_DSV4_PER_REQUEST_DECODE_QLI")) {
+                // Each packed decode row belongs to a different request.
+                // Retain a schedule distinct from single-request prefill with
+                // the same total number of query tokens.
+                auto &states = forward_context.deepseek_v4_qli_metadata;
+                auto [entry, created] = states.try_emplace(
+                    kPackedDecodeQliKeyBase + requests - 1,
+                    std::make_shared<infinilm::global_state::DeepseekV4QliMetadataState>());
+                if (created) {
+                    const auto &schedule = per_request_qli_schedule(requests);
+                    // Keep static replay inputs out of the graph scratch pool.
+                    entry->second->tensor = infinilm::runtime::Tensor::empty_parameter(
+                        runtime, {schedule.size()}, infinilm::runtime::DataType::kInt32);
+                    runtime.memcpyH2D(entry->second->tensor->data(), schedule.data(),
+                                      entry->second->tensor->nbytes());
+                }
+                qli_metadata = entry->second->tensor;
+            } else if (requests == 1) {
+                const size_t qli_key_length = metadata.first_total_sequence_length.value_or(max_kv);
+                auto &qli_states = forward_context.deepseek_v4_qli_metadata;
+                // All ratio-4 layers share identical QLI scheduling geometry. A
+                // single stable buffer also lets graph replay refresh it once pe
+                // decode step.
+                // Key the shared schedule by query rows: each captured decode
+                // batch size needs its own host-side scheduling geometry.
+                auto [qli_state_it, inserted] = qli_states.try_emplace(
+                    query->size(0),
+                    std::make_shared<
+                        infinilm::global_state::DeepseekV4QliMetadataState>());
+                auto qli_state = qli_state_it->second;
+                qli_state->query_length = query->size(0);
+                const size_t scheduled_query_length = std::getenv("INFINILM_QLI_QUERY1") != nullptr
+                                                        ? 1
+                                                        : qli_state->query_length;
+                if (inserted) {
+                    qli_state->tensor = make_qli_metadata(
+                        runtime, scheduled_query_length, qli_key_length,
+                        requests);
+                    qli_state->refresh =
+                        [runtime_ptr = &runtime,
+                         tensor = qli_state->tensor,
+                         query_length = scheduled_query_length,
+                         requests](
+                            size_t key_length) {
+                            refresh_qli_metadata(
+                                *runtime_ptr, tensor, query_length, key_length,
+                                requests);
+                        };
+                } else if (!qli_state->pre_uploaded
+                           && qli_state->last_key_length != qli_key_length
+                           && runtime.graphCaptureState()
+                                  == infinilm::execution::graph::GraphManager::
+                                      CaptureState::kInactive) {
+                    // Only refresh when geometry actually changes. Repeated H2D
+                    // copies from concurrent rank workers trigger ACL 507015.
+                    qli_state->refresh(qli_key_length);
+                    qli_state->last_key_length = qli_key_length;
+                }
+                qli_metadata = qli_state->tensor;
+            } else if (std::getenv("INFINILM_ENABLE_VENDOR_QLI") == nullptr) {
+                // Batched prefill uses the host schedule; decode took the branch above.
+                const size_t qli_key_length = metadata.first_total_sequence_length.value_or(max_kv);
+                auto &qli_states = forward_context.deepseek_v4_qli_metadata;
+                // Key the shared schedule by query rows: each captured decode
+                // batch size needs its own host-side scheduling geometry.
+                auto [qli_state_it, inserted] = qli_states.try_emplace(
+                    query->size(0),
+                    std::make_shared<
+                        infinilm::global_state::DeepseekV4QliMetadataState>());
+                auto qli_state = qli_state_it->second;
+                qli_state->query_length = query->size(0);
+                const size_t scheduled_query_length = std::getenv("INFINILM_QLI_QUERY1") != nullptr
+                                                        ? 1
+                                                        : qli_state->query_length;
+                if (inserted) {
+                    qli_state->tensor = make_qli_metadata(
+                        runtime, scheduled_query_length, qli_key_length,
+                        requests);
+                    qli_state->refresh =
+                        [runtime_ptr = &runtime,
+                         tensor = qli_state->tensor,
+                         query_length = scheduled_query_length,
+                         requests](
+                            size_t key_length) {
+                            refresh_qli_metadata(
+                                *runtime_ptr, tensor, query_length, key_length,
+                                requests);
+                        };
+                }
+                qli_metadata = qli_state->tensor;
+            } else {
+                qli_metadata = vendor_qli();
             }
-            qli_metadata = qli_state->tensor;
-        } else if (std::getenv("INFINILM_ENABLE_VENDOR_QLI") == nullptr) {
-            // Batched prefill uses the host schedule; decode took the branch above.
-            const size_t qli_key_length = metadata.first_total_sequence_length.value_or(max_kv);
-            auto &qli_states = forward_context.deepseek_v4_qli_metadata;
-            // Key the shared schedule by query rows: each captured decode
-            // batch size needs its own host-side scheduling geometry.
-            auto [qli_state_it, inserted] = qli_states.try_emplace(
-                query->size(0),
-                std::make_shared<
-                    infinilm::global_state::DeepseekV4QliMetadataState>());
-            auto qli_state = qli_state_it->second;
-            qli_state->query_length = query->size(0);
-            const size_t scheduled_query_length = std::getenv("INFINILM_QLI_QUERY1") != nullptr
-                                                    ? 1
-                                                    : qli_state->query_length;
-            if (inserted) {
-                qli_state->tensor = make_qli_metadata(
-                    runtime, scheduled_query_length, qli_key_length,
-                    requests);
-                qli_state->refresh =
-                    [runtime_ptr = &runtime,
-                     tensor = qli_state->tensor,
-                     query_length = scheduled_query_length,
-                     requests](
-                        size_t key_length) {
-                        refresh_qli_metadata(
-                            *runtime_ptr, tensor, query_length, key_length,
-                            requests);
-                    };
-            }
-            qli_metadata = qli_state->tensor;
-        } else {
-            // Batched sequences have independent causal ranges; use the vendo
-            // metadata kernel, which recomputes per replay as a host segment.
-            qli_metadata = infinilm::runtime::Tensor::empty(
-                runtime, {size_t{1024}},
+            compressed_sparse_indices = infinilm::runtime::Tensor::empty(
+                runtime, {query->size(0), 1, index_topk},
                 infinilm::runtime::DataType::kInt32);
-            infinilm::execution::submit<
-                infini::ops::VllmQuantLightningIndexerMetadata>(
-                runtime,
-                infini::ops::VllmQuantLightningIndexerMetadata::DefaultConfig(
-                    runtime.device().type()),
-                qli_metadata, query_lengths,
-                *metadata.total_sequence_lengths,
-                static_cast<int64_t>(indexer_heads), int64_t{1},
-                static_cast<int64_t>(indexer_head_dim), int64_t{0}, int64_t{0},
-                static_cast<int64_t>(requests),
-                static_cast<int64_t>(packed_decode ? 1 : max_query),
-                static_cast<int64_t>(max_kv), std::string{"TND"},
-                std::string{"PA_BSND"}, static_cast<int64_t>(index_topk),
-                int64_t{3}, std::numeric_limits<int64_t>::max(),
-                std::numeric_limits<int64_t>::max(), int64_t{4});
+            const auto select_keys = [&] {
+                infinilm::execution::submit<infini::ops::VllmQuantLightningIndexer>(
+                    runtime,
+                    infini::ops::VllmQuantLightningIndexer::DefaultConfig(runtime.device().type()),
+                    compressed_sparse_indices, empty_f32,
+                    indexer_query_i8_flat->view(
+                        {query->size(0), indexer_heads, indexer_head_dim}),
+                    indexer_key_cache, indexer_weights_f16,
+                    indexer_query_scale_f16->view({query->size(0), indexer_heads}),
+                    indexer_scale_cache, query_lengths, *metadata.total_sequence_lengths,
+                    compressed_block_table, qli_metadata, int64_t{0}, int64_t{0},
+                    std::string{"TND"}, std::string{"PA_BSND"},
+                    static_cast<int64_t>(index_topk), int64_t{3},
+                    std::numeric_limits<int64_t>::max(),
+                    std::numeric_limits<int64_t>::max(), int64_t{4}, false);
+            };
+            if (pipeline_indexer && !parallel_projection) {
+                // QLI reads the index cache only. Join the distinct main KV
+                // write before attention reads the selected compressed rows.
+                runtime.recordGraphParallelBranches(write_compressed, select_keys);
+            } else {
+                select_keys();
+            }
         }
-        compressed_sparse_indices = infinilm::runtime::Tensor::empty(
-            runtime, {query->size(0), 1, index_topk},
-            infinilm::runtime::DataType::kInt32);
-        infinilm::execution::submit<infini::ops::VllmQuantLightningIndexer>(
-            runtime,
-            infini::ops::VllmQuantLightningIndexer::DefaultConfig(runtime.device().type()),
-            compressed_sparse_indices, empty_f32,
-            indexer_query_i8_flat->view(
-                {query->size(0), indexer_heads, indexer_head_dim}),
-            indexer_key_cache, indexer_weights_f16,
-            indexer_query_scale_f16->view({query->size(0), indexer_heads}),
-            indexer_scale_cache, query_lengths, *metadata.total_sequence_lengths,
-            compressed_block_table, qli_metadata, int64_t{0}, int64_t{0},
-            std::string{"TND"}, std::string{"PA_BSND"},
-            static_cast<int64_t>(index_topk), int64_t{3},
-            std::numeric_limits<int64_t>::max(),
-            std::numeric_limits<int64_t>::max(), int64_t{4}, false);
     }
 
     auto &sas_states = forward_context.deepseek_v4_sas_metadata;
@@ -1064,6 +1480,17 @@ hc_pre(infinilm::runtime::Runtime &runtime,
             comb, 0.0, comb);
         return {y, post, comb};
     }
+    if (stream_input && std::getenv("INFINILM_DSV4_FLAT_HC_PRE") != nullptr) {
+        // Match the vendor's token-major descriptor while retaining the caller's views.
+        const size_t tokens = batch * seq;
+        const size_t streams = static_cast<size_t>(hc_mult);
+        infinilm::execution::submit<infini::ops::HcPre>(
+            runtime, infini::ops::HcPre::DefaultConfig(runtime.device().type()),
+            y->view({tokens, d}), post->view({tokens, streams}),
+            comb->view({tokens, streams, streams}), x->view({tokens, streams, d}),
+            hc_fn, hc_scale, hc_base, hc_mult, sinkhorn_iters, norm_eps, hc_eps);
+        return {y, post, comb};
+    }
     infinilm::execution::submit<infini::ops::HcPre>(
         runtime, infini::ops::HcPre::DefaultConfig(runtime.device().type()),
         y, post, comb, x, hc_fn, hc_scale, hc_base, hc_mult, sinkhorn_iters, norm_eps, hc_eps);
@@ -1155,6 +1582,15 @@ DeepseekV4MLA::DeepseekV4MLA(infinilm::runtime::Runtime &runtime,
                                    runtime, q_lora, heads * head_dim, q, false, dtype,
                                    rank_info.tp_rank, rank_info.tp_size, static_cast<int>(heads)));
     wkv_ = bind_child("wkv", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden, head_dim, q, false, dtype));
+    if (runtime.device().type() == infinilm::runtime::Device::Type::kAscend
+        && std::getenv("INFINILM_DSV4_FUSED_QKV_A") != nullptr) {
+        const auto rows = q_lora + head_dim;
+        using infinilm::runtime::DataType;
+        fused_qkv_weight_ = bind_derived_weight("fused_qkv_weight",
+                                                infinilm::weights::Weight(runtime, {rows, hidden}, DataType::kInt8));
+        fused_qkv_scale_ = bind_derived_weight("fused_qkv_scale",
+                                               infinilm::weights::Weight(runtime, {rows, 1}, DataType::kFloat32));
+    }
     kv_norm_ = bind_child("kv_norm", std::make_shared<infinilm::layers::RMSNorm>(runtime, head_dim, config->get<double>("rms_norm_eps"), infinilm::runtime::DataType::kFloat32));
     wo_a_ = bind_child("wo_a", std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
                                    runtime, local_heads * head_dim, o_groups * o_lora, dense_quant(), false, dtype,
@@ -1178,6 +1614,11 @@ DeepseekV4MLA::DeepseekV4MLA(infinilm::runtime::Runtime &runtime,
             indexer_heads_ = config->get_or<size_t>("index_n_heads", heads);
             indexer_head_dim_ = config->get_or<size_t>("index_head_dim", head_dim / 4);
             index_topk_ = config->get_or<size_t>("index_topk", 512);
+            if (runtime.device().type() == infinilm::runtime::Device::Type::kAscend
+                && dtype == infinilm::runtime::DataType::kBFloat16
+                && std::getenv("INFINILM_DSV4_VLLM_INDEXER") != nullptr) {
+                indexer_hadamard_ = make_indexer_hadamard(runtime, indexer_head_dim_);
+            }
             const size_t indexer_coff = head_dim / indexer_head_dim_;
             indexer_wq_b_ = bind_child("indexer.wq_b", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, q_lora, indexer_heads_ * indexer_head_dim_, q, false, dtype));
             indexer_weights_proj_ = bind_child("indexer.weights_proj", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden, indexer_heads_, dense_quant(), false, dtype));
@@ -1217,6 +1658,25 @@ DeepseekV4MLA::DeepseekV4MLA(infinilm::runtime::Runtime &runtime,
     bind_weight("attn_sink", attn_sink_);
 }
 
+void DeepseekV4MLA::process_weights_after_loading(
+    infinilm::runtime::Runtime &runtime, bool pre_transpose) {
+    fused_qkv_ready_ = false;
+    if (!fused_qkv_weight_ || pre_transpose) {
+        return;
+    }
+    size_t offset = 0;
+    for (const auto &projection : {wq_a_, wkv_}) {
+        const auto weight = projection->weight();
+        auto parameters = projection->state_dict();
+        auto scale = static_cast<infinilm::runtime::Tensor>(parameters.at("weight_scale"));
+        const auto rows = weight->size(0);
+        fused_qkv_weight_->narrow({{0, offset, rows}})->copy_from(runtime, weight);
+        fused_qkv_scale_->narrow({{0, offset, rows}})->copy_from(runtime, scale);
+        offset += rows;
+    }
+    fused_qkv_ready_ = true;
+}
+
 infinilm::runtime::Tensor DeepseekV4MLA::forward(const infinilm::runtime::Tensor &positions,
                                                  const infinilm::runtime::Tensor &hidden_states,
                                                  infinilm::global_state::ForwardContext &forward_context,
@@ -1231,36 +1691,7 @@ infinilm::runtime::Tensor DeepseekV4MLA::forward(const infinilm::runtime::Tensor
     const size_t batch = hshape[0];
     const size_t seq = hshape[1];
     auto hidden_flat = hidden->view({batch * seq, hshape[2]});
-    auto q_a = hidden_packed
-                 ? wq_a_->forward_quantized(runtime, hidden_packed, hidden_scale)
-                 : wq_a_->forward(runtime, hidden_flat);
-    auto [q_latent_packed, q_latent_scale] = rms_norm_dynamic_quant(
-        runtime, q_a, q_norm_->weight(), q_norm_->eps());
-    auto q_linear = wq_b_->forward_quantized(
-        runtime, q_latent_packed, q_latent_scale);
-    auto q_norm_input = q_linear->view({batch * seq * local_heads_, head_dim_});
-    auto q_norm_output = infinilm::runtime::Tensor::empty(
-        runtime, q_norm_input->shape(), q_norm_input->dtype());
-    infinilm::execution::submit<infini::ops::RmsNorm>(
-        runtime, infini::ops::RmsNorm::DefaultConfig(runtime.device().type()),
-        q_norm_input, q_head_norm_weight_,
-        static_cast<float>(1e-6), q_norm_output);
-    q_linear = q_norm_output->view({batch, seq, local_heads_ * head_dim_});
-    auto kv_linear = kv_norm_->forward(
-        runtime,
-        hidden_packed ? wkv_->forward_quantized(runtime, hidden_packed, hidden_scale)
-                      : wkv_->forward(runtime, hidden_flat));
     const bool paged = attention_backend_ != backends::AttentionBackend::STATIC_ATTN;
-    infinilm::runtime::Tensor q, k, v;
-    if (paged) {
-        q = q_linear->view({seq, local_heads_, head_dim_});
-        k = kv_linear->view({seq, 1, head_dim_});
-        v = kv_linear->view({seq, 1, head_dim_});
-    } else {
-        q = q_linear->view({batch, seq, local_heads_, head_dim_});
-        k = kv_linear->view({batch, seq, 1, head_dim_});
-        v = kv_linear->view({batch, seq, 1, head_dim_});
-    }
     const size_t rope_dim = std::min<size_t>(64, head_dim_);
     auto pos = positions;
     if (paged && pos->ndim() == 2) {
@@ -1268,16 +1699,126 @@ infinilm::runtime::Tensor DeepseekV4MLA::forward(const infinilm::runtime::Tensor
     }
     infinilm::runtime::Tensor rope_positions;
     const auto &rope_offsets = forward_context.attn_metadata.input_offsets;
-    if (rope_offsets && rope_offsets.value()->size(0) > 2
-        && static_cast<size_t>(pos->numel()) + 1
-               == rope_offsets.value()->size(0)) {
-        // Packed decode: one new token per request at independent positions.
+    const bool packed_verify = forward_context.deepseek_v4_qli_metadata.count(kDeepseekV4PackedVerifyQliKey) != 0;
+    if (packed_verify) {
+        // A two-token verify and a two-row decode share RoPE holders.
+        // Use explicit positions for both, so their replay contracts agree.
         rope_positions = pos;
+    } else if (rope_offsets && rope_offsets.value()->size(0) > 2) {
+        const bool one_token_per_request = pos->numel() + 1 == rope_offsets.value()->size(0);
+        const bool ragged_prefill_rope = std::getenv("INFINILM_DSV4_RAGGED_PREFILL_ROPE") != nullptr;
+        if (one_token_per_request || ragged_prefill_rope) {
+            // Each request has its own absolute positions, including when
+            // prefilling multiple prompt chunks with different lengths.
+            rope_positions = pos;
+        }
     }
     infinilm::runtime::Tensor q_rope;
     infinilm::runtime::Tensor k_rope;
     const bool ascend_partial_rope = paged && runtime.device().type() == infinilm::runtime::Device::Type::kAscend;
-    if (ascend_partial_rope) {
+    const bool use_aux_stream = !fused_qkv_ready_ && hidden_packed
+                             && runtime.device().type() == infinilm::runtime::Device::Type::kAscend
+                             && runtime.isGraphRecording()
+                             && std::getenv("INFINILM_DSV4_MLA_AUX_STREAM") != nullptr;
+    // A previous layer on the primary stream must have populated the
+    // per-position tables before Q and KV can read them independently.
+    const auto rope_state = forward_context.deepseek_v4_rope.find(
+        {reinterpret_cast<size_t>(rope_.get()), seq});
+    const bool packed_decode = rope_offsets && seq > 1 && rope_offsets.value()->numel() == seq + 1;
+    const bool split_kv = use_aux_stream && paged && (packed_verify || packed_decode) && compress_ratio_ > 1
+                       && batch == 1 && forward_context.attn_metadata.slot_mapping
+                       && rope_state != forward_context.deepseek_v4_rope.end()
+                       && rope_state->second && rope_state->second->gathered_this_forward
+                       && std::getenv("INFINILM_DSV4_VERIFY_KV_STREAM") != nullptr;
+    infinilm::runtime::Tensor q_a;
+    infinilm::runtime::Tensor kv_a;
+    if (fused_qkv_ready_ && hidden_packed) {
+        const auto q_channels = wq_a_->out_features();
+        const auto kv_channels = wkv_->out_features();
+        auto projected = infinilm::runtime::Tensor::empty(
+            runtime, {batch * seq, q_channels + kv_channels}, hidden->dtype());
+        infinilm::execution::submit<infini::ops::I8Gemm>(
+            runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
+            infini::ops::I8Gemm::DefaultConfig(runtime.device().type()),
+            projected, hidden_packed, hidden_scale,
+            fused_qkv_weight_->permute({1, 0}), fused_qkv_scale_,
+            std::optional<infinilm::runtime::Tensor>{});
+        q_a = projected->narrow({{1, 0, q_channels}})->contiguous(runtime);
+        kv_a = projected->narrow({{1, q_channels, kv_channels}})->contiguous(runtime);
+    } else if (!split_kv) {
+        q_a = hidden_packed
+                ? wq_a_->forward_quantized(runtime, hidden_packed, hidden_scale)
+                : wq_a_->forward(runtime, hidden_flat);
+    }
+    infinilm::runtime::Tensor q_latent_packed, q_latent_scale, q_linear, kv_linear;
+    const auto project_q = [&] {
+        if (split_kv) {
+            q_a = wq_a_->forward_quantized(runtime, hidden_packed, hidden_scale);
+        }
+        std::tie(q_latent_packed, q_latent_scale) = rms_norm_dynamic_quant(
+            runtime, q_a, q_norm_->weight(), q_norm_->eps());
+        q_linear = wq_b_->forward_quantized(runtime, q_latent_packed, q_latent_scale);
+    };
+    const auto project_kv = [&] {
+        if (!kv_a) {
+            kv_a = hidden_packed
+                     ? wkv_->forward_quantized(runtime, hidden_packed, hidden_scale)
+                     : wkv_->forward(runtime, hidden_flat);
+        }
+        kv_linear = kv_norm_->forward(runtime, kv_a);
+    };
+    const auto normalize_heads = [&] {
+        auto q_norm_input = q_linear->view({batch * seq * local_heads_, head_dim_});
+        auto q_norm_output = infinilm::runtime::Tensor::empty(
+            runtime, q_norm_input->shape(), q_norm_input->dtype());
+        infinilm::execution::submit<infini::ops::RmsNorm>(
+            runtime, infini::ops::RmsNorm::DefaultConfig(runtime.device().type()),
+            q_norm_input, q_head_norm_weight_,
+            static_cast<float>(1e-6), q_norm_output);
+        q_linear = q_norm_output->view({batch, seq, local_heads_ * head_dim_});
+    };
+    const bool parallel_compressor = split_kv
+                                  && (compress_ratio_ == 128 || !forward_context.attn_metadata.exhaustive_indices)
+                                  && std::getenv("INFINILM_DSV4_PARALLEL_COMPRESSOR") != nullptr;
+    const auto project_split = [&](const std::function<void()> &compress) {
+        const size_t start_position = forward_context.attn_metadata.first_past_sequence_length.value_or(0);
+        // Match the Ascend decode schedule. Finish rotary and sliding KV
+        // scatter on the second stream before compressed attention consumes it.
+        runtime.recordGraphParallelBranches([&] {
+            project_kv();
+            k_rope = kv_linear->view({seq, 1, head_dim_})->contiguous(runtime);
+            apply_v4_partial_rope(runtime, k_rope, rope_, forward_context, start_position, rope_positions, false);
+            auto &storage = forward_context.kv_cache_vec.at(cache_index(layer_idx_, CacheSlot::SlidingWindow));
+            update_shared_kv_cache(runtime, k_rope, storage, *forward_context.attn_metadata.slot_mapping); }, [&] {
+            project_q();
+            normalize_heads();
+            q_rope = q_linear->view({seq, local_heads_, head_dim_})->contiguous(runtime);
+            apply_v4_partial_rope(runtime, q_rope, rope_, forward_context, start_position, rope_positions, false); }, compress);
+    };
+    if (split_kv) {
+        if (!parallel_compressor) {
+            project_split({});
+        }
+    } else {
+        if (use_aux_stream) {
+            runtime.recordGraphParallelBranches(project_kv, project_q);
+        } else {
+            project_q();
+            project_kv();
+        }
+        normalize_heads();
+    }
+    infinilm::runtime::Tensor q, k, v;
+    if (paged && !split_kv) {
+        q = q_linear->view({seq, local_heads_, head_dim_});
+        k = kv_linear->view({seq, 1, head_dim_});
+        v = kv_linear->view({seq, 1, head_dim_});
+    } else if (!paged) {
+        q = q_linear->view({batch, seq, local_heads_, head_dim_});
+        k = kv_linear->view({batch, seq, 1, head_dim_});
+        v = kv_linear->view({batch, seq, 1, head_dim_});
+    }
+    if (ascend_partial_rope && !split_kv) {
         const size_t start_position = forward_context.attn_metadata
                                           .first_past_sequence_length.value_or(0);
         q_rope = q->contiguous(runtime);
@@ -1286,7 +1827,7 @@ infinilm::runtime::Tensor DeepseekV4MLA::forward(const infinilm::runtime::Tensor
             runtime, q_rope, rope_, forward_context, start_position, rope_positions, false);
         apply_v4_partial_rope(
             runtime, k_rope, rope_, forward_context, start_position, rope_positions, false);
-    } else {
+    } else if (!split_kv) {
         auto q_rot = q->narrow({{q->ndim() - 1, head_dim_ - rope_dim, rope_dim}})->contiguous(runtime);
         auto k_rot = k->narrow({{k->ndim() - 1, head_dim_ - rope_dim, rope_dim}})->contiguous(runtime);
         q_rot = rope_->forward(runtime, q_rot, pos, true);
@@ -1306,9 +1847,8 @@ infinilm::runtime::Tensor DeepseekV4MLA::forward(const infinilm::runtime::Tensor
                 runtime, q_rope, k_rope, layer_idx_, local_heads_, head_dim_,
                 sinks, forward_context);
         } else {
-            infinilm::runtime::Tensor indexer_query;
-            infinilm::runtime::Tensor indexer_weights;
-            if (compress_ratio_ == 4) {
+            const auto project_query = [&] {
+                infinilm::runtime::Tensor indexer_query;
                 auto indexer_q = indexer_wq_b_->forward_quantized(
                                                   runtime, q_latent_packed, q_latent_scale)
                                      ->view({seq, indexer_heads_, indexer_head_dim_});
@@ -1334,13 +1874,18 @@ infinilm::runtime::Tensor DeepseekV4MLA::forward(const infinilm::runtime::Tensor
                         runtime, {indexer_q_main, indexer_q_rot},
                         indexer_q->ndim() - 1, indexer_q->shape());
                 }
-                indexer_weights = indexer_weights_proj_->forward(
-                                                           runtime, hidden_flat)
-                                      ->view({seq, indexer_heads_});
+                return indexer_query;
+            };
+            const auto project_weights = [&] {
+                return indexer_weights_proj_->forward(runtime, hidden_flat)->view({seq, indexer_heads_});
+            };
+            std::function<void(const std::function<void()> &)> parallel_projection;
+            if (parallel_compressor) {
+                parallel_projection = project_split;
             }
             attn_out = compressed_sparse_shared_kv_attention(
-                runtime, q_rope, k_rope, hidden, indexer_query,
-                indexer_weights, layer_idx_, local_heads_, head_dim_,
+                runtime, q_rope, k_rope, hidden, project_query,
+                project_weights, indexer_hadamard_, layer_idx_, local_heads_, head_dim_,
                 compress_ratio_, indexer_heads_, indexer_head_dim_,
                 index_topk_, sinks,
                 static_cast<infinilm::runtime::Tensor>(compressor_ape_),
@@ -1351,7 +1896,7 @@ infinilm::runtime::Tensor DeepseekV4MLA::forward(const infinilm::runtime::Tensor
                 static_cast<infinilm::runtime::Tensor>(indexer_wkv_),
                 static_cast<infinilm::runtime::Tensor>(indexer_wgate_),
                 static_cast<infinilm::runtime::Tensor>(indexer_norm_),
-                rope_, forward_context);
+                rope_, forward_context, split_kv, parallel_projection);
         }
     } else {
         attn_out = attn_->forward(q_rope, k_rope, v, forward_context);
@@ -1370,7 +1915,30 @@ infinilm::runtime::Tensor DeepseekV4MLA::forward(const infinilm::runtime::Tensor
     }
     const size_t rows = attn_out->numel() / (local_heads_ * head_dim_);
     auto attn_flat = attn_out->view({rows, local_heads_ * head_dim_});
-    auto projected = wo_a_->forward(runtime, attn_flat);
+    infinilm::runtime::Tensor projected;
+    const size_t width = local_heads_ * head_dim_;
+    const bool try_tbmm = runtime.device().type() == infinilm::runtime::Device::Type::kAscend
+                       && std::getenv("INFINILM_DSV4_TBMM_WO_A") != nullptr
+                       && rows <= 32
+                       && forward_context.attn_metadata.first_past_sequence_length.value_or(0) > 0
+                       && !forward_context.pre_transpose
+                       && (attn_flat->dtype() == infinilm::runtime::DataType::kBFloat16
+                           || attn_flat->dtype() == infinilm::runtime::DataType::kFloat16);
+    const auto weight = try_tbmm ? wo_a_->weight() : infinilm::runtime::Tensor{};
+    if (weight && weight->shape() == infinilm::runtime::Shape{o_lora_, width}
+        && weight->dtype() == attn_flat->dtype()) {
+        auto input = attn_flat->view({rows, 1, width});
+        auto rhs = weight->view({1, o_lora_, width});
+        auto result = infinilm::runtime::Tensor::empty(
+            runtime, {rows, 1, o_lora_}, attn_flat->dtype());
+        infinilm::execution::submit<infini::ops::TransposeBatchMatMul>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::TransposeBatchMatMul::DefaultConfig(runtime.device().type()),
+            input, rhs, result, /*transpose_rhs=*/true);
+        projected = result->view({rows, o_lora_});
+    } else {
+        projected = wo_a_->forward(runtime, attn_flat);
+    }
     auto output = wo_b_->forward(runtime, projected);
     if (paged) {
         return output->view({1, seq, hidden_states->shape()[2]});
@@ -1482,6 +2050,7 @@ void DeepseekV4ExpertBank::process_weights_after_loading(
 }
 
 DeepseekV4Expert::DeepseekV4Expert(
+    infinilm::runtime::Runtime &runtime,
     const std::shared_ptr<DeepseekV4ExpertBank> &bank,
     size_t expert_index,
     const std::shared_ptr<infinilm::config::ModelConfig> &config,
@@ -1533,23 +2102,132 @@ DeepseekV4Expert::DeepseekV4Expert(
     bind_weight("w2.weight_scale", w2_scale_);
     bind_weight("w3.weight", w3_);
     bind_weight("w3.weight_scale", w3_scale_);
+    if (!bank->grouped_layout_
+        && w1_->device().type() == infinilm::runtime::Device::Type::kAscend
+        && std::getenv("INFINILM_DSV4_SHARED_W13") != nullptr) {
+        const size_t rows = w1_->size(0) + w3_->size(0);
+        fused_gate_up_ = bind_derived_weight(
+            "fused_gate_up", infinilm::weights::Weight(
+                                 runtime, {rows, w1_->size(1)}, infinilm::runtime::DataType::kInt8));
+        fused_gate_up_scale_ = bind_derived_weight(
+            "fused_gate_up_scale", infinilm::weights::Weight(
+                                       runtime, {rows, 1}, infinilm::runtime::DataType::kFloat32));
+        shared_swiglu_limit_ = config->get_or<double>("swiglu_limit", 0.0);
+    }
+}
+
+void DeepseekV4Expert::process_weights_after_loading(
+    infinilm::runtime::Runtime &runtime, bool pre_transpose) {
+    fused_gate_up_nz_scale_ = {};
+    shared_down_nz_scale_ = {};
+    fused_gate_up_nz_ = {};
+    shared_down_nz_ = {};
+    fused_gate_up_ready_ = false;
+    if (!fused_gate_up_ || pre_transpose) {
+        return;
+    }
+    const size_t gate_rows = w1_->size(0);
+    const size_t up_rows = w3_->size(0);
+    fused_gate_up_->narrow({{0, 0, gate_rows}})->copy_from(runtime, w1_.tensor());
+    fused_gate_up_->narrow({{0, gate_rows, up_rows}})->copy_from(runtime, w3_.tensor());
+    fused_gate_up_scale_->narrow({{0, 0, gate_rows}})->copy_from(runtime, w1_scale_.tensor());
+    fused_gate_up_scale_->narrow({{0, gate_rows, up_rows}})->copy_from(runtime, w3_scale_.tensor());
+    if (std::getenv("INFINILM_DSV4_EXACT_NZ_SCALES") != nullptr
+        && std::getenv("INFINILM_DSV4_I8_WEIGHT_NZ") != nullptr) {
+        const auto pack = [&](const infinilm::runtime::Tensor &weight) {
+            const auto channels_in = weight->size(1);
+            const auto channels_out = weight->size(0);
+            if (channels_in % 16 != 0 || channels_out % 32 != 0) {
+                return infinilm::runtime::Tensor{};
+            }
+            return weight->permute({1, 0})
+                ->view({channels_in / 16, 16, channels_out / 32, 32})
+                ->permute({2, 0, 1, 3})
+                ->contiguous(runtime);
+        };
+        auto gate_scale = infinilm::quantization::exact_bf16_scales(runtime, fused_gate_up_scale_.tensor());
+        auto down_scale = infinilm::quantization::exact_bf16_scales(runtime, w2_scale_.tensor());
+        if (gate_scale && down_scale) {
+            fused_gate_up_nz_ = pack(fused_gate_up_);
+            shared_down_nz_ = pack(w2_);
+            fused_gate_up_nz_scale_ = gate_scale;
+            shared_down_nz_scale_ = down_scale;
+        }
+    }
+    fused_gate_up_ready_ = true;
 }
 
 infinilm::runtime::Tensor DeepseekV4Expert::forward(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &hidden_states,
     bool allreduce) const {
-    infinilm::quantization::ParamsMap p1{{"weight", w1_}, {"weight_scale", w1_scale_}};
-    infinilm::quantization::ParamsMap p3{{"weight", w3_}, {"weight_scale", w3_scale_}};
-    auto [gate, up] = quantization_->forward_gate_up(
-        runtime, p1, p3, hidden_states, false, false);
-    auto intermediate = infinilm::runtime::Tensor::empty(runtime, gate->shape(), gate->dtype());
-    infinilm::layers::mlp::branch_activation_into(runtime, intermediate, up, gate);
-    infinilm::quantization::ParamsMap p2{{"weight", w2_}, {"weight_scale", w2_scale_}};
-    if (!allreduce) {
-        return quantization_->forward(runtime, p2, intermediate, false);
+    const infinilm::quantization::ParamsMap down_parameters{
+        {"weight", w2_}, {"weight_scale", w2_scale_}};
+    if (fused_gate_up_ready_ && !allreduce && shared_swiglu_limit_ > 0.0
+        && std::getenv("INFINILM_DSV4_SHARED_CLAMPED_W8A8") != nullptr) {
+        using infinilm::runtime::DataType;
+        using infinilm::runtime::Tensor;
+        const auto device = runtime.device().type();
+        const auto input_width = hidden_states->shape().back();
+        const size_t rows = hidden_states->numel() / input_width;
+        const auto gate_width = fused_gate_up_->size(0);
+        auto input = hidden_states->contiguous(runtime)->view({rows, input_width});
+        auto packed = Tensor::empty(runtime, {rows, input_width}, DataType::kInt8);
+        auto input_scale = Tensor::empty(runtime, {rows}, DataType::kFloat32);
+        auto empty_scale = Tensor::empty(runtime, {0}, DataType::kFloat32);
+        auto gate_up = Tensor::empty(runtime, {rows, gate_width}, DataType::kInt32);
+        auto activated = Tensor::empty(runtime, {rows, gate_width / 2}, DataType::kInt8);
+        auto activated_scale = Tensor::empty(runtime, {rows}, DataType::kFloat32);
+
+        infinilm::execution::submit<infini::ops::DynamicQuantI8>(
+            runtime, infini::ops::DynamicQuantI8::DefaultConfig(device),
+            input, packed, input_scale);
+        infinilm::execution::submit<infini::ops::I8Gemm>(
+            runtime, infini::ops::I8Gemm::DefaultConfig(device),
+            gate_up, packed, empty_scale,
+            fused_gate_up_nz_ ? fused_gate_up_nz_ : fused_gate_up_->permute({1, 0}),
+            fused_gate_up_nz_ ? fused_gate_up_nz_scale_ : fused_gate_up_scale_.tensor(), std::optional<Tensor>{});
+        infinilm::execution::submit<infini::ops::DequantSwigluQuantDense>(
+            runtime, infini::ops::DequantSwigluQuantDense::DefaultConfig(device),
+            activated, activated_scale, gate_up,
+            fused_gate_up_scale_->view({gate_width}), input_scale, shared_swiglu_limit_);
+
+        if (shared_down_nz_ && hidden_states->dtype() == DataType::kBFloat16) {
+            auto output = Tensor::empty(runtime, {rows, w2_->size(0)}, hidden_states->dtype());
+            infinilm::execution::submit<infini::ops::I8Gemm>(
+                runtime, infini::ops::I8Gemm::DefaultConfig(device),
+                output, activated, activated_scale->view({rows, 1}), shared_down_nz_,
+                shared_down_nz_scale_, std::optional<Tensor>{});
+            return output->view(hidden_states->shape());
+        }
+        return quantization_->forward_quantized(
+                                runtime, down_parameters, activated, activated_scale->view({rows, 1}),
+                                false, 1.0f, hidden_states->dtype())
+            ->view(hidden_states->shape());
     }
-    return quantization_->forward_allreduce(runtime, p2, intermediate, false, communicator_);
+    infinilm::runtime::Tensor intermediate;
+    if (fused_gate_up_ready_) {
+        infinilm::quantization::ParamsMap gate_up_params{
+            {"weight", fused_gate_up_}, {"weight_scale", fused_gate_up_scale_}};
+        auto packed = quantization_->forward(
+            runtime, gate_up_params, hidden_states, false);
+        auto shape = packed->shape();
+        shape.back() /= 2;
+        intermediate = infinilm::runtime::Tensor::empty(runtime, shape, packed->dtype());
+        infinilm::layers::mlp::packed_activation_into(runtime, intermediate, packed);
+    } else {
+        infinilm::quantization::ParamsMap p1{{"weight", w1_}, {"weight_scale", w1_scale_}};
+        infinilm::quantization::ParamsMap p3{{"weight", w3_}, {"weight_scale", w3_scale_}};
+        auto [gate, up] = quantization_->forward_gate_up(
+            runtime, p1, p3, hidden_states, false, false);
+        intermediate = infinilm::runtime::Tensor::empty(runtime, gate->shape(), gate->dtype());
+        infinilm::layers::mlp::branch_activation_into(runtime, intermediate, up, gate);
+    }
+    if (!allreduce) {
+        return quantization_->forward(runtime, down_parameters, intermediate, false);
+    }
+    return quantization_->forward_allreduce(
+        runtime, down_parameters, intermediate, false, communicator_);
 }
 
 DeepseekV4MoE::DeepseekV4MoE(
@@ -1596,7 +2274,7 @@ DeepseekV4MoE::DeepseekV4MoE(
     for (size_t i = 0; i < expert_count_; ++i) {
         experts_.push_back(bind_child(
             "experts." + std::to_string(i),
-            std::make_shared<DeepseekV4Expert>(expert_bank_, i, config, rank_info)));
+            std::make_shared<DeepseekV4Expert>(runtime, expert_bank_, i, config, rank_info)));
     }
 
     const size_t shared = config->get<size_t>("n_shared_experts");
@@ -1609,7 +2287,7 @@ DeepseekV4MoE::DeepseekV4MoE(
                                       runtime, shared_config, rank_info, 1, shared_intermediate, false));
         shared_experts_ = bind_child(
             "shared_experts", std::make_shared<DeepseekV4Expert>(
-                                  shared_expert_bank_, 0, shared_config, rank_info));
+                                  runtime, shared_expert_bank_, 0, shared_config, rank_info));
     }
 }
 
@@ -1628,137 +2306,165 @@ infinilm::runtime::Tensor DeepseekV4MoE::forward(
     const size_t tokens = hidden_states->numel() / hidden_size_;
     auto flat = hidden_states->view({tokens, hidden_size_});
     auto flat_mutable = flat;
-    auto logits = gate_->forward(runtime, flat_mutable);
+    infinilm::runtime::Tensor routed, shared;
+    const auto compute_routed = [&] {
+        auto logits = gate_->forward(runtime, flat_mutable);
 
-    std::optional<infinilm::runtime::Tensor> route_bias;
-    std::optional<infinilm::runtime::Tensor> route_input_ids;
-    std::optional<infinilm::runtime::Tensor> route_tid2eid;
-    if (hash_router_) {
-        if (!input_ids || input_ids->numel() != tokens) {
-            throw std::invalid_argument(
-                "DeepseekV4 hash router requires one input id per token");
+        std::optional<infinilm::runtime::Tensor> route_bias;
+        std::optional<infinilm::runtime::Tensor> route_input_ids;
+        std::optional<infinilm::runtime::Tensor> route_tid2eid;
+        if (hash_router_) {
+            if (!input_ids || input_ids->numel() != tokens) {
+                throw std::invalid_argument(
+                    "DeepseekV4 hash router requires one input id per token");
+            }
+            route_input_ids = input_ids->view({tokens});
+            route_tid2eid = static_cast<infinilm::runtime::Tensor>(tid2eid_);
+        } else {
+            route_bias = static_cast<infinilm::runtime::Tensor>(gate_bias_);
         }
-        route_input_ids = input_ids->view({tokens});
-        route_tid2eid = static_cast<infinilm::runtime::Tensor>(tid2eid_);
-    } else {
-        route_bias = static_cast<infinilm::runtime::Tensor>(gate_bias_);
-    }
 
-    auto topk_weights = infinilm::runtime::Tensor::empty(
-        runtime, {tokens, topk_}, infinilm::runtime::DataType::kFloat32);
-    auto topk_ids = infinilm::runtime::Tensor::empty(
-        runtime, {tokens, topk_}, infinilm::runtime::DataType::kInt32);
-    auto normalized_scores = infinilm::runtime::Tensor::empty(
-        runtime, {tokens, expert_count_}, infinilm::runtime::DataType::kFloat32);
-    infinilm::execution::submit<infini::ops::MoeGatingTopKHash>(
-        runtime, infini::ops::MoeGatingTopKHash::DefaultConfig(runtime.device().type()),
-        topk_weights, topk_ids, normalized_scores, logits, route_bias,
-        route_input_ids, route_tid2eid, static_cast<int64_t>(topk_),
-        routed_scaling_factor_);
+        auto topk_weights = infinilm::runtime::Tensor::empty(
+            runtime, {tokens, topk_}, infinilm::runtime::DataType::kFloat32);
+        auto topk_ids = infinilm::runtime::Tensor::empty(
+            runtime, {tokens, topk_}, infinilm::runtime::DataType::kInt32);
+        auto normalized_scores = infinilm::runtime::Tensor::empty(
+            runtime, {tokens, expert_count_}, infinilm::runtime::DataType::kFloat32);
+        infinilm::execution::submit<infini::ops::MoeGatingTopKHash>(
+            runtime, infini::ops::MoeGatingTopKHash::DefaultConfig(runtime.device().type()),
+            topk_weights, topk_ids, normalized_scores, logits, route_bias,
+            route_input_ids, route_tid2eid, static_cast<int64_t>(topk_),
+            routed_scaling_factor_);
 
-    const size_t expanded_tokens = tokens * topk_;
-    auto expanded_x = infinilm::runtime::Tensor::empty(
-        runtime, {expanded_tokens, hidden_size_},
-        infinilm::runtime::DataType::kInt8);
-    auto expanded_row_idx = infinilm::runtime::Tensor::empty(
-        runtime, {expanded_tokens}, infinilm::runtime::DataType::kInt32);
-    // The fused W13 path consumes cumulative expert boundaries; W2 can
-    // consume the same group list with GroupedMatmulV5's cumulative mode.
-    static const bool use_cumulative_routing = [] {
-        const char *flag = std::getenv("INFINILM_DSV4_MOE_CUMSUM_FUSION");
-        return flag && std::string_view(flag) == "1";
-    }();
-    const bool cumulative_routing = fused_w13_ && use_cumulative_routing;
-    auto routing_groups = infinilm::runtime::Tensor::empty(
-        runtime, {expert_count_}, infinilm::runtime::DataType::kInt32);
-    auto input_scale = infinilm::runtime::Tensor::empty(
-        runtime, {expanded_tokens}, infinilm::runtime::DataType::kFloat32);
-    const auto device_type = runtime.device().type();
-    if (cumulative_routing) {
-        using CumulativeRouting = infini::ops::MoeInitRoutingQuantV2Cumulative;
-        infinilm::execution::submit<CumulativeRouting>(
-            runtime, CumulativeRouting::DefaultConfig(device_type),
-            expanded_x, expanded_row_idx, routing_groups, input_scale,
-            flat, topk_ids);
-    } else {
-        using Routing = infini::ops::MoeInitRoutingQuantV2;
-        infinilm::execution::submit<Routing>(
-            runtime, Routing::DefaultConfig(device_type),
-            expanded_x, expanded_row_idx, routing_groups, input_scale,
-            flat, topk_ids);
-    }
-    auto expert_groups = infinilm::runtime::Tensor::empty(
-        runtime, {expert_count_}, infinilm::runtime::DataType::kInt64);
-    infinilm::execution::submit<infini::ops::Cast>(
-        runtime, infini::ops::Cast::DefaultConfig(device_type),
-        routing_groups, expert_groups);
+        const size_t expanded_tokens = tokens * topk_;
+        auto expanded_x = infinilm::runtime::Tensor::empty(
+            runtime, {expanded_tokens, hidden_size_},
+            infinilm::runtime::DataType::kInt8);
+        auto expanded_row_idx = infinilm::runtime::Tensor::empty(
+            runtime, {expanded_tokens}, infinilm::runtime::DataType::kInt32);
+        // The fused W13 path consumes cumulative expert boundaries; W2 can
+        // consume the same group list with GroupedMatmulV5's cumulative mode.
+        static const bool use_cumulative_routing = [] {
+            const char *flag = std::getenv("INFINILM_DSV4_MOE_CUMSUM_FUSION");
+            return flag && std::string_view(flag) == "1";
+        }();
+        const bool cumulative_routing = fused_w13_ && use_cumulative_routing;
+        const bool routing_v3 = cumulative_routing && std::getenv("INFINILM_DSV4_MOE_ROUTING_V3") != nullptr;
+        auto routing_groups = infinilm::runtime::Tensor::empty(
+            runtime, {expert_count_},
+            routing_v3 ? infinilm::runtime::DataType::kInt64 : infinilm::runtime::DataType::kInt32);
+        auto input_scale = infinilm::runtime::Tensor::empty(
+            runtime, {expanded_tokens}, infinilm::runtime::DataType::kFloat32);
+        const auto device_type = runtime.device().type();
+        if (routing_v3) {
+            using Routing = infini::ops::MoeInitRoutingV3Cumulative;
+            infinilm::execution::submit<Routing>(
+                runtime, Routing::DefaultConfig(device_type),
+                expanded_x, expanded_row_idx, routing_groups, input_scale,
+                flat, topk_ids);
+        } else if (cumulative_routing) {
+            using CumulativeRouting = infini::ops::MoeInitRoutingQuantV2Cumulative;
+            infinilm::execution::submit<CumulativeRouting>(
+                runtime, CumulativeRouting::DefaultConfig(device_type),
+                expanded_x, expanded_row_idx, routing_groups, input_scale,
+                flat, topk_ids);
+        } else {
+            using Routing = infini::ops::MoeInitRoutingQuantV2;
+            infinilm::execution::submit<Routing>(
+                runtime, Routing::DefaultConfig(device_type),
+                expanded_x, expanded_row_idx, routing_groups, input_scale,
+                flat, topk_ids);
+        }
+        auto expert_groups = routing_groups;
+        if (!routing_v3) {
+            expert_groups = infinilm::runtime::Tensor::empty(
+                runtime, {expert_count_}, infinilm::runtime::DataType::kInt64);
+            infinilm::execution::submit<infini::ops::Cast>(
+                runtime, infini::ops::Cast::DefaultConfig(device_type),
+                routing_groups, expert_groups);
+        }
 
-    auto expert_token_ends = expert_groups;
-    if (fused_w13_ && !cumulative_routing) {
-        expert_token_ends = infinilm::runtime::Tensor::empty(
-            runtime, {expert_count_}, infinilm::runtime::DataType::kInt64);
-        infinilm::execution::submit<infini::ops::Cumsum>(
-            runtime, infini::ops::Cumsum::DefaultConfig(device_type),
-            expert_groups, int64_t{0},
-            std::optional<infinilm::runtime::DataType>{
-                infinilm::runtime::DataType::kInt64},
-            expert_token_ends);
-    }
+        auto expert_token_ends = expert_groups;
+        if (fused_w13_ && !cumulative_routing) {
+            expert_token_ends = infinilm::runtime::Tensor::empty(
+                runtime, {expert_count_}, infinilm::runtime::DataType::kInt64);
+            infinilm::execution::submit<infini::ops::Cumsum>(
+                runtime, infini::ops::Cumsum::DefaultConfig(device_type),
+                expert_groups, int64_t{0},
+                std::optional<infinilm::runtime::DataType>{
+                    infinilm::runtime::DataType::kInt64},
+                expert_token_ends);
+        }
 
-    auto activated = infinilm::runtime::Tensor::empty(
-        runtime, {expanded_tokens, local_intermediate_size_},
-        infinilm::runtime::DataType::kInt8);
-    auto activated_scale = infinilm::runtime::Tensor::empty(
-        runtime, {expanded_tokens}, infinilm::runtime::DataType::kFloat32);
-    if (fused_w13_) {
-        infinilm::execution::submit<
-            infini::ops::GroupedMatmulSwigluQuantWeightNz>(
-            runtime,
-            infini::ops::GroupedMatmulSwigluQuantWeightNz::DefaultConfig(
-                runtime.device().type()),
-            activated, activated_scale, expanded_x,
-            static_cast<infinilm::runtime::Tensor>(expert_bank_->w13_bank_),
-            static_cast<infinilm::runtime::Tensor>(expert_bank_->w13_scale_bank_),
-            input_scale, expert_token_ends, swiglu_limit_);
-    } else {
-        auto gate_up = infinilm::runtime::Tensor::empty(
-            runtime, {expanded_tokens, 2 * local_intermediate_size_},
-            infinilm::runtime::DataType::kInt32);
+        auto activated = infinilm::runtime::Tensor::empty(
+            runtime, {expanded_tokens, local_intermediate_size_},
+            infinilm::runtime::DataType::kInt8);
+        auto activated_scale = infinilm::runtime::Tensor::empty(
+            runtime, {expanded_tokens}, infinilm::runtime::DataType::kFloat32);
+        if (fused_w13_) {
+            infinilm::execution::submit<
+                infini::ops::GroupedMatmulSwigluQuantWeightNz>(
+                runtime,
+                infini::ops::GroupedMatmulSwigluQuantWeightNz::DefaultConfig(
+                    runtime.device().type()),
+                activated, activated_scale, expanded_x,
+                static_cast<infinilm::runtime::Tensor>(expert_bank_->w13_bank_),
+                static_cast<infinilm::runtime::Tensor>(expert_bank_->w13_scale_bank_),
+                input_scale, expert_token_ends, swiglu_limit_);
+        } else {
+            auto gate_up = infinilm::runtime::Tensor::empty(
+                runtime, {expanded_tokens, 2 * local_intermediate_size_},
+                infinilm::runtime::DataType::kInt32);
+            infinilm::execution::submit<infini::ops::MoeGroupedMatmul>(
+                runtime, infini::ops::MoeGroupedMatmul::DefaultConfig(runtime.device().type()),
+                gate_up, expanded_x,
+                static_cast<infinilm::runtime::Tensor>(expert_bank_->w13_bank_),
+                std::nullopt, std::nullopt, expert_groups, 1);
+            infinilm::execution::submit<
+                infini::ops::DequantSwigluQuant>(
+                runtime, infini::ops::DequantSwigluQuant::DefaultConfig(runtime.device().type()),
+                activated, activated_scale, gate_up,
+                static_cast<infinilm::runtime::Tensor>(expert_bank_->w13_scale_bank_),
+                input_scale, expert_groups);
+        }
+
+        auto expert_output = infinilm::runtime::Tensor::empty(
+            runtime, {expanded_tokens, hidden_size_},
+            infinilm::runtime::DataType::kBFloat16);
         infinilm::execution::submit<infini::ops::MoeGroupedMatmul>(
             runtime, infini::ops::MoeGroupedMatmul::DefaultConfig(runtime.device().type()),
-            gate_up, expanded_x,
-            static_cast<infinilm::runtime::Tensor>(expert_bank_->w13_bank_),
-            std::nullopt, std::nullopt, expert_groups, 1);
-        infinilm::execution::submit<
-            infini::ops::DequantSwigluQuant>(
-            runtime, infini::ops::DequantSwigluQuant::DefaultConfig(runtime.device().type()),
-            activated, activated_scale, gate_up,
-            static_cast<infinilm::runtime::Tensor>(expert_bank_->w13_scale_bank_),
-            input_scale, expert_groups);
+            expert_output, activated,
+            static_cast<infinilm::runtime::Tensor>(expert_bank_->grouped_w2_bank_),
+            std::optional<infinilm::runtime::Tensor>{
+                static_cast<infinilm::runtime::Tensor>(expert_bank_->grouped_w2_scale_bank_)},
+            std::optional<infinilm::runtime::Tensor>{activated_scale},
+            expert_groups, cumulative_routing ? 0 : 1);
+
+        auto combine_weights = infinilm::runtime::Tensor::empty(
+            runtime, topk_weights->shape(), infinilm::runtime::DataType::kBFloat16);
+        infinilm::execution::submit<infini::ops::Cast>(
+            runtime, infini::ops::Cast::DefaultConfig(runtime.device().type()),
+            topk_weights, combine_weights);
+        routed = infinilm::runtime::Tensor::empty(
+            runtime, {tokens, hidden_size_}, infinilm::runtime::DataType::kBFloat16);
+        infinilm::execution::submit<infini::ops::MoeTokenUnpermute>(
+            runtime, infini::ops::MoeTokenUnpermute::DefaultConfig(runtime.device().type()),
+            routed, expert_output, expanded_row_idx, combine_weights);
+    };
+    const auto compute_shared = [&] {
+        shared = shared_experts_->forward(runtime, hidden_states, false)
+                     ->view({tokens, hidden_size_});
+    };
+    if (shared_experts_ && runtime.device().type() == infinilm::runtime::Device::Type::kAscend
+        && runtime.isGraphRecording()
+        && std::getenv("INFINILM_DSV4_SHARED_AUX_STREAM") != nullptr) {
+        runtime.recordGraphParallelBranches(compute_shared, compute_routed);
+    } else {
+        compute_routed();
+        if (shared_experts_) {
+            compute_shared();
+        }
     }
-
-    auto expert_output = infinilm::runtime::Tensor::empty(
-        runtime, {expanded_tokens, hidden_size_},
-        infinilm::runtime::DataType::kBFloat16);
-    infinilm::execution::submit<infini::ops::MoeGroupedMatmul>(
-        runtime, infini::ops::MoeGroupedMatmul::DefaultConfig(runtime.device().type()),
-        expert_output, activated,
-        static_cast<infinilm::runtime::Tensor>(expert_bank_->grouped_w2_bank_),
-        std::optional<infinilm::runtime::Tensor>{
-            static_cast<infinilm::runtime::Tensor>(expert_bank_->grouped_w2_scale_bank_)},
-        std::optional<infinilm::runtime::Tensor>{activated_scale},
-        expert_groups, cumulative_routing ? 0 : 1);
-
-    auto combine_weights = infinilm::runtime::Tensor::empty(
-        runtime, topk_weights->shape(), infinilm::runtime::DataType::kBFloat16);
-    infinilm::execution::submit<infini::ops::Cast>(
-        runtime, infini::ops::Cast::DefaultConfig(runtime.device().type()),
-        topk_weights, combine_weights);
-    auto routed = infinilm::runtime::Tensor::empty(
-        runtime, {tokens, hidden_size_}, infinilm::runtime::DataType::kBFloat16);
-    infinilm::execution::submit<infini::ops::MoeTokenUnpermute>(
-        runtime, infini::ops::MoeTokenUnpermute::DefaultConfig(runtime.device().type()),
-        routed, expert_output, expanded_row_idx, combine_weights);
 
     if (!shared_experts_) {
         infinilm::engine::distributed::allreduce_(
@@ -1768,8 +2474,6 @@ infinilm::runtime::Tensor DeepseekV4MoE::forward(
 
     // Routed and shared experts both produce TP partial sums. Add locally,
     // then reduce once instead of sending two small messages per layer.
-    auto shared = shared_experts_->forward(runtime, hidden_states, false)
-                      ->view({tokens, hidden_size_});
     auto combined = infinilm::runtime::Tensor::empty(
         runtime, routed->shape(), routed->dtype());
     infinilm::execution::submit<infini::ops::Add>(
@@ -1788,6 +2492,7 @@ DeepseekV4DecoderLayer::DeepseekV4DecoderLayer(infinilm::runtime::Runtime &runti
                                                const layers::moe::EPConfig &ep_config,
                                                std::shared_ptr<infinilm::layers::RoPE> rope) {
     models::validate_runtime_construction(config, runtime, rank_info);
+    hc_sinkhorn_iters_ = config->get_or<int64_t>("hc_sinkhorn_iters", 20);
     const auto hidden = config->get<size_t>("hidden_size");
     const auto eps = config->get<double>("rms_norm_eps");
     attn_norm_ = bind_child("attn_norm", std::make_shared<infinilm::layers::RMSNorm>(runtime, hidden, eps, infinilm::runtime::DataType::kBFloat16));
@@ -1815,29 +2520,46 @@ infinilm::runtime::Tensor DeepseekV4DecoderLayer::forward(const infinilm::runtim
                                                           infinilm::runtime::Tensor &residual,
                                                           infinilm::global_state::ForwardContext &forward_context) const {
     auto &runtime = forward_context.require_runtime();
-    int64_t hc_sinkhorn_iters = 10;
-    if (forward_context.attn_metadata.input_offsets
-        && forward_context.attn_metadata.input_offsets.value()
-        && forward_context.attn_metadata.input_offsets.value()->size(0) <= 5) {
-        hc_sinkhorn_iters = 20;
-    }
     auto [attn_input, attn_post, attn_comb] = hc_pre(
         runtime, hidden_states, hc_attn_fn_, hc_attn_scale_, hc_attn_base_, 4,
-        hc_sinkhorn_iters, 1e-6, 1e-6);
-    auto [attn_packed, attn_scale] = rms_norm_dynamic_quant(
-        runtime, attn_input, attn_norm_->weight(), attn_norm_->eps());
+        hc_sinkhorn_iters_, 1e-6, 1e-6);
+    auto [normalized_attn, attn_packed, attn_scale] = normalize_attention_input(
+        runtime, attn_input, *attn_norm_);
     auto attn_output = attn_->forward(
-        positions, attn_input, forward_context, attn_packed, attn_scale);
+        positions, normalized_attn, forward_context, attn_packed, attn_scale);
     auto after_attn = hc_post(runtime, attn_output, hidden_states, attn_post, attn_comb);
     auto [ffn_input, ffn_post, ffn_comb] = hc_pre(
         runtime, after_attn, hc_ffn_fn_, hc_ffn_scale_, hc_ffn_base_, 4,
-        hc_sinkhorn_iters, 1e-6, 1e-6);
+        hc_sinkhorn_iters_, 1e-6, 1e-6);
     ffn_input = ffn_norm_->forward(runtime, ffn_input);
     auto ffn_output = ffn_->forward(runtime, ffn_input, input_ids, forward_context);
     hidden_states = hc_post(runtime, ffn_output, after_attn, ffn_post, ffn_comb);
     residual = hidden_states;
     return hidden_states;
 }
+
+namespace {
+infinilm::runtime::Tensor gather_v4_vocab_logits(
+    infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &local_logits,
+    size_t tp_size, infinicclComm_t comm) {
+    if (tp_size == 1) {
+        return local_logits;
+    }
+    const auto &shape = local_logits->shape();
+    const size_t batch = shape[0];
+    const size_t seq = shape[1];
+    const size_t local_vocab = shape[2];
+    auto gathered = infinilm::runtime::Tensor::empty(
+        runtime, {tp_size * batch * seq * local_vocab}, local_logits->dtype());
+    infinilm::engine::distributed::allgather_(
+        runtime, gathered, local_logits->view({batch * seq * local_vocab}), comm);
+    return gathered
+        ->view({tp_size, batch, seq, local_vocab})
+        ->permute({1, 2, 0, 3})
+        ->contiguous(runtime)
+        ->view({batch, seq, tp_size * local_vocab});
+}
+} // namespace
 
 DeepseekV4MTP::DeepseekV4MTP(infinilm::runtime::Runtime &runtime,
                              std::shared_ptr<infinilm::config::ModelConfig> config,
@@ -1846,6 +2568,7 @@ DeepseekV4MTP::DeepseekV4MTP(infinilm::runtime::Runtime &runtime,
                              const layers::moe::EPConfig &ep_config,
                              std::shared_ptr<infinilm::layers::RoPE> rope) {
     models::validate_runtime_construction(config, runtime, rank_info);
+    hc_sinkhorn_iters_ = config->get_or<int64_t>("hc_sinkhorn_iters", 20);
     const auto hidden = config->get<size_t>("hidden_size");
     const auto vocab = config->get<size_t>("vocab_size");
     const auto eps = config->get<double>("rms_norm_eps");
@@ -1863,7 +2586,19 @@ DeepseekV4MTP::DeepseekV4MTP(infinilm::runtime::Runtime &runtime,
     hnorm_ = bind_child("hnorm", std::make_shared<infinilm::layers::RMSNorm>(runtime, hidden, eps, config->get_dtype()));
     e_proj_ = bind_child("e_proj", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden, hidden, dense_quant(), false, config->get_dtype()));
     h_proj_ = bind_child("h_proj", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden, hidden, dense_quant(), false, config->get_dtype()));
-    head_ = bind_child("head", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden, vocab, dense_quant(), false, config->get_dtype()));
+    const bool shard_head = rank_info.tp_size > 1
+                         && vocab % static_cast<size_t>(rank_info.tp_size) == 0
+                         && std::getenv("INFINILM_DSV4_MTP_TP_HEAD") != nullptr;
+    if (shard_head) {
+        head_tp_size_ = static_cast<size_t>(rank_info.tp_size);
+        head_tp_comm_ = rank_info.comm;
+        head_ = bind_child("head", std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
+                                       runtime, hidden, vocab, dense_quant(), false, config->get_dtype(),
+                                       rank_info.tp_rank, rank_info.tp_size));
+    } else {
+        head_ = bind_child("head", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+                                       runtime, hidden, vocab, dense_quant(), false, config->get_dtype()));
+    }
     norm_ = bind_child("norm", std::make_shared<infinilm::layers::RMSNorm>(runtime, hidden, eps, config->get_dtype()));
     emb_ = bind_child("emb", std::make_shared<infinilm::layers::Embedding>(runtime, vocab, hidden, std::nullopt, config->get_dtype()));
     hc_attn_fn_ = infinilm::weights::Weight(runtime, {24, 16384}, infinilm::runtime::DataType::kFloat32);
@@ -1962,17 +2697,17 @@ infinilm::runtime::Tensor DeepseekV4MTP::forward(
 
     auto [attn_input, attn_post, attn_comb] = hc_pre(
         runtime, x, hc_attn_fn_, hc_attn_scale_, hc_attn_base_,
-        static_cast<int64_t>(hc_mult_), 20, norm_eps_, hc_eps_);
-    auto [attn_packed, attn_scale] = rms_norm_dynamic_quant(
-        runtime, attn_input, attn_norm_->weight(), attn_norm_->eps());
+        static_cast<int64_t>(hc_mult_), hc_sinkhorn_iters_, norm_eps_, hc_eps_);
+    auto [normalized_attn, attn_packed, attn_scale] = normalize_attention_input(
+        runtime, attn_input, *attn_norm_);
     auto attn_output = attn_->forward(
-        positions, attn_input, forward_context, attn_packed, attn_scale);
+        positions, normalized_attn, forward_context, attn_packed, attn_scale);
     auto after_attn = hc_post(
         runtime, attn_output, x, attn_post, attn_comb);
 
     auto [ffn_input, ffn_post, ffn_comb] = hc_pre(
         runtime, after_attn, hc_ffn_fn_, hc_ffn_scale_, hc_ffn_base_,
-        static_cast<int64_t>(hc_mult_), 20, norm_eps_, hc_eps_);
+        static_cast<int64_t>(hc_mult_), hc_sinkhorn_iters_, norm_eps_, hc_eps_);
     ffn_input = ffn_norm_->forward(runtime, ffn_input);
     auto ffn_output = ffn_->forward(
         runtime, ffn_input, input_ids, forward_context);
@@ -2003,7 +2738,8 @@ infinilm::runtime::Tensor DeepseekV4MTP::logits(
         runtime, streams, hc_head_fn_, hc_head_scale_, hc_head_base_,
         hc_head_rms_weight_, norm_eps_);
     auto normalized = norm_->forward(runtime, compressed);
-    return head_->forward(runtime, normalized);
+    return gather_v4_vocab_logits(
+        runtime, head_->forward(runtime, normalized), head_tp_size_, head_tp_comm_);
 }
 
 DeepseekV4Model::DeepseekV4Model(infinilm::runtime::Runtime &runtime,
@@ -2145,15 +2881,30 @@ infinilm::InfinilmModel::Output DeepseekV4ForCausalLM::forward(const Input &inpu
         }
     }
 
+    forward_context.attn_metadata.packed_mtp_draft = input.sample_all_positions && input.target_hidden_states.has_value();
     prepare_v4_qli_metadata_before_kernels(input, forward_context, model_config_);
+    forward_context.attn_metadata.masked_kv_slots = false;
     if (input.target_hidden_states && mtp_) {
+        forward_context.attn_metadata.masked_kv_slots = std::getenv("INFINILM_DSV4_MTP_SAFE_SLOT_SCATTER") != nullptr;
         auto mtp_hidden = mtp_->forward(input.position_ids.value(), input.input_ids.value(),
                                         input.target_hidden_states.value(), forward_context);
         auto &runtime = forward_context.require_runtime();
-        auto mtp_logits = mtp_->logits(runtime, mtp_hidden);
+        auto logits_hidden = mtp_hidden;
+        if (input.draft_logits_indices) {
+            const auto &indices = input.draft_logits_indices.value();
+            const size_t width = mtp_hidden->shape().back();
+            auto selected = infinilm::runtime::Tensor::empty(
+                runtime, {indices->numel(), width}, mtp_hidden->dtype());
+            infinilm::execution::submit<infini::ops::Embedding>(
+                runtime, infini::ops::Embedding::DefaultConfig(runtime.device().type()),
+                indices, mtp_hidden->view({mtp_hidden->numel() / width, width}), selected);
+            logits_hidden = selected->view({indices->numel(), 1, width});
+        }
+        auto mtp_logits = mtp_->logits(runtime, logits_hidden);
         return {mtp_logits, mtp_hidden};
     }
     auto target_hidden = model_->forward(input, forward_context);
+    const auto full_hidden = input.return_all_hidden_states ? target_hidden : infinilm::runtime::Tensor{};
     auto &runtime = forward_context.require_runtime();
     if (!input.sample_all_positions
         && forward_context.attn_metadata.last_token_ids
@@ -2173,27 +2924,9 @@ infinilm::InfinilmModel::Output DeepseekV4ForCausalLM::forward(const Input &inpu
         target_hidden = selected->view({requests, 1, hidden_width});
     }
     auto hidden = model_->head_hidden(runtime, target_hidden);
-    auto local_logits = lm_head_->forward(runtime, hidden);
-    if (tp_size_ == 1) {
-        return {local_logits, target_hidden};
-    }
-    const auto &shape = local_logits->shape();
-    const size_t batch = shape[0];
-    const size_t seq = shape[1];
-    const size_t local_vocab = shape[2];
-    auto gathered = infinilm::runtime::Tensor::empty(
-        runtime,
-        {tp_size_ * batch * seq * local_vocab},
-        local_logits->dtype());
-    infinilm::engine::distributed::allgather_(
-        runtime, gathered,
-        local_logits->view({batch * seq * local_vocab}), tp_comm_);
-    auto logits = gathered
-                      ->view({tp_size_, batch, seq, local_vocab})
-                      ->permute({1, 2, 0, 3})
-                      ->contiguous(runtime)
-                      ->view({batch, seq, tp_size_ * local_vocab});
-    return {logits, target_hidden};
+    auto logits = gather_v4_vocab_logits(
+        runtime, lm_head_->forward(runtime, hidden), tp_size_, tp_comm_);
+    return {logits, full_hidden ? full_hidden : target_hidden};
 }
 
 void DeepseekV4ForCausalLM::reset_cache(const cache::CacheConfig *cache_config,
@@ -2221,15 +2954,22 @@ void DeepseekV4ForCausalLM::reset_cache(const cache::CacheConfig *cache_config,
 
     auto &runtime = forward_context.require_runtime();
     forward_context.deepseek_v4_qli_metadata.clear();
+    std::vector<std::array<int32_t, 1024>> host_metadata;
+    std::vector<infinilm::runtime::Runtime::HostUpload> uploads;
+    host_metadata.reserve(max_batch_size);
+    uploads.reserve(max_batch_size);
     for (size_t batch_size = 1; batch_size <= max_batch_size; ++batch_size) {
         auto state = std::make_shared<global_state::DeepseekV4QliMetadataState>();
-        state->tensor = make_qli_metadata(
-            runtime, batch_size, batch_size, batch_size);
+        host_metadata.emplace_back(make_qli_metadata_host(batch_size, batch_size, batch_size));
+        state->tensor = infinilm::runtime::Tensor::empty(
+            runtime, {host_metadata.back().size()}, infinilm::runtime::DataType::kInt32);
+        uploads.push_back(
+            {state->tensor->data(), host_metadata.back().data(), state->tensor->nbytes()});
         state->query_length = batch_size;
         state->pre_uploaded = true;
-        forward_context.deepseek_v4_qli_metadata.emplace(
-            batch_size, std::move(state));
+        forward_context.deepseek_v4_qli_metadata.emplace(batch_size, std::move(state));
     }
+    runtime.memcpyH2DBatch(uploads);
 }
 
 std::shared_ptr<infinilm::config::ModelConfig> create_deepseek_v4_model_config(std::shared_ptr<infinilm::config::ModelConfig> config) {

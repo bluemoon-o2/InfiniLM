@@ -20,6 +20,6 @@ cmake -S "$REPO_ROOT/third_party/InfiniCore/submodules/InfiniCCL" -B "$BUILD_ROO
 cmake --build "$BUILD_ROOT/InfiniCCL" --parallel
 cmake --install "$BUILD_ROOT/InfiniCCL"
 
-cmake -S "$REPO_ROOT/third_party/InfiniCore/submodules/InfiniOps" -B "$BUILD_ROOT/InfiniOps" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$INSTALL_ROOT" -DWITH_ASCEND=ON -DGENERATE_PYTHON_BINDINGS=ON -DINFINI_RT_ROOT="$INSTALL_ROOT"
+cmake -S "$REPO_ROOT/third_party/InfiniCore/submodules/InfiniOps" -B "$BUILD_ROOT/InfiniOps" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$INSTALL_ROOT" -DWITH_ASCEND=ON -DGENERATE_PYTHON_BINDINGS=ON -DINFINI_OPS_OPS="$REPO_ROOT/third_party/InfiniCore/submodules/InfiniOps/scripts/configs/ops_ascend_deepseek_v4_w8a8.json" -DINFINI_RT_ROOT="$INSTALL_ROOT"
 cmake --build "$BUILD_ROOT/InfiniOps" --parallel
 cmake --install "$BUILD_ROOT/InfiniOps"

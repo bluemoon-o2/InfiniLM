@@ -163,6 +163,16 @@ def _cast_checkpoint_tensor(tensor, dtype):
         return tensor
     from .lib import _infinilm
 
+    native_types = (infinicore.float16, infinicore.bfloat16, infinicore.float32)
+    if (
+        tensor.dtype in native_types
+        and dtype in native_types
+        and infinicore.get_device_count("cpu") > 0
+    ):
+        converted = infinicore.empty(tensor.shape, dtype=dtype, device="cpu")
+        _infinilm._cast_checkpoint_tensor_(tensor._underlying, converted._underlying)
+        return converted
+
     # The Ascend-only runtime may not expose a CPU allocator. Keep the
     # checkpoint mmap as the source and let Torch own the converted CPU copy.
     if tensor.dtype in (
@@ -187,8 +197,10 @@ def _cast_checkpoint_tensor(tensor, dtype):
         raw_storage = (scalar_type * tensor.numel()).from_address(tensor.data_ptr())
         raw = np.ctypeslib.as_array(raw_storage).reshape(tensor.shape)
         converted_torch = torch.from_numpy(raw)
-        if tensor.dtype == infinicore.bfloat16:
-            converted_torch = converted_torch.view(torch.bfloat16)
+        if tensor.dtype in (infinicore.bfloat16, infinicore.float16):
+            converted_torch = converted_torch.view(
+                infinicore.utils.to_torch_dtype(tensor.dtype)
+            )
         converted_torch = converted_torch.to(
             dtype=infinicore.utils.to_torch_dtype(dtype)
         )

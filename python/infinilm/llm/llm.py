@@ -194,8 +194,13 @@ class LLMEngine:
                 and (
                     type(self.processor).build_model_inputs
                     is not BasicLLMProcessor.build_model_inputs
-                    or self.model_runner.speculative_runner is not None
-                    or config.use_mla
+                    or (
+                        (
+                            self.model_runner.speculative_runner is not None
+                            or config.use_mla
+                        )
+                        and not self.model_runner.dsv4_split_prefill_decode
+                    )
                 )
             ):
                 raise ValueError(
@@ -218,6 +223,10 @@ class LLMEngine:
                 chunked_prefill_size=config.chunked_prefill_size,
                 enable_mixed_batching=config.enable_mixed_batching,
                 enable_deepseek_v4_cache=model_engine.model_type == "deepseek_v4",
+                decode_lookahead_tokens=config.num_draft_tokens,
+                decode_query_budget=2
+                if self.model_runner.dsv4_split_prefill_decode
+                else 1,
             )
             if model_engine.model_type == "videonsa":
                 self.model_runner.bind_nsa_scheduler(self.scheduler)
@@ -454,6 +463,15 @@ class LLMEngine:
             requests, sampled_token_ids
         )
         for req, token_ids in zip(requests, sampled_token_ids):
+            if req.kv_recompute_until is not None:
+                computed = req.num_local_cached_tokens + len(req.slot_mapping)
+                self.scheduler.commit_computed_tokens(req, computed)
+                req.num_computed_tokens = computed
+                if computed == req.kv_recompute_until:
+                    req.kv_recompute_until = None
+                if req.is_aborted() and not self._async_abort_owner:
+                    _finalize_aborted_request(req, FinishReason.CANCELED)
+                continue
             # A chunked prefill step computes prompt tokens only;
             # its sampled row predicts a mid-prompt position and is
             # discarded. Advance the computed boundary to the chunk

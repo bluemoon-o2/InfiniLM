@@ -36,6 +36,7 @@ public:
                                       infinilm::global_state::ForwardContext &forward_context) const;
 
 private:
+    int64_t hc_sinkhorn_iters_{20};
     std::shared_ptr<infinilm::layers::RMSNorm> attn_norm_;
     std::shared_ptr<DeepseekV4MLA> attn_;
     std::shared_ptr<infinilm::layers::RMSNorm> ffn_norm_;

@@ -1,6 +1,8 @@
 #include "compressed_tensors.hpp"
 #include "execution/submit.hpp"
 #include "runtime/runtime.hpp"
+#include <cstdint>
+#include <cstdlib>
 
 #include <algorithm>
 #include <cmath>
@@ -9,6 +11,29 @@
 #include <optional>
 
 namespace infinilm::quantization {
+
+// Some W8A8 checkpoints store BF16 scales in an FP32 container. Preserve
+// all bits, including the sign, and decline the fast path for other scales.
+infinilm::runtime::Tensor exact_bf16_scales(
+    infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &source) {
+    using namespace infinilm::runtime;
+    if (!source || source->dtype() != DataType::kFloat32 || !source->is_contiguous()) {
+        return {};
+    }
+    std::vector<uint32_t> values(source->numel());
+    runtime.memcpyD2H(values.data(), source->data(), source->nbytes());
+    std::vector<uint16_t> packed;
+    packed.reserve(values.size());
+    for (uint32_t bits : values) {
+        if ((bits & 0xffffU) != 0 || (bits & 0x7f800000U) == 0x7f800000U) {
+            return {};
+        }
+        packed.push_back(static_cast<uint16_t>(bits >> 16));
+    }
+    auto result = Tensor::empty_parameter(runtime, source->shape(), DataType::kBFloat16);
+    runtime.memcpyH2D(result->data(), packed.data(), result->nbytes(), false);
+    return result;
+}
 
 std::vector<ParamDescriptor> CompressedTensors::get_param_layout(
     size_t in_features, size_t out_features,
@@ -56,7 +81,9 @@ infinilm::runtime::Tensor CompressedTensors::forward(
         throw std::invalid_argument("W8A8 bias must belong to the supplied Runtime");
     }
     infinilm::runtime::Tensor input_contiguous;
-    auto effective_weight_scale = weight_scale;
+    auto effective_weight_scale = exact_nz_scale_ && alpha == 1.0f && !has_bias && input->dtype() == infinilm::runtime::DataType::kBFloat16
+                                    ? exact_nz_scale_
+                                    : weight_scale;
     infinilm::runtime::Tensor output, input_packed, input_scale;
     try {
         input_contiguous = input->contiguous(runtime);
@@ -328,7 +355,9 @@ infinilm::runtime::Tensor CompressedTensors::forward_quantized(
             "prequantized W8A8 operands and weight geometry differ");
     }
 
-    auto effective_weight_scale = weight_scale;
+    auto effective_weight_scale = exact_nz_scale_ && alpha == 1.0f && !has_bias && output_dtype == infinilm::runtime::DataType::kBFloat16
+                                    ? exact_nz_scale_
+                                    : weight_scale;
     if (std::fabs(alpha - 1.0f) > 1e-7f) {
         effective_weight_scale = infinilm::runtime::Tensor::empty(
             runtime, weight_scale->shape(), weight_scale->dtype());
@@ -363,41 +392,55 @@ infinilm::runtime::Tensor CompressedTensors::forward_quantized(
 std::shared_ptr<BaseQuantization> CompressedTensors::process_weights_after_loading(
     infinilm::runtime::Runtime &runtime, ParamsMap &params,
     bool pre_transpose, int) const {
-    if (!pre_transpose) {
+    const bool request_nz = runtime.device().type() == infinilm::runtime::Device::Type::kAscend
+                         && std::getenv("INFINILM_DSV4_I8_WEIGHT_NZ") != nullptr;
+    if (!pre_transpose && !request_nz) {
         return nullptr;
     }
     runtime.assertOwnerThread();
     if (runtime.graphCaptureState() != infinilm::execution::graph::GraphManager::CaptureState::kInactive) {
-        throw std::logic_error("W8A8 pre_transpose requires inactive graph state");
+        throw std::logic_error("W8A8 weight packing requires inactive graph state");
     }
 
     const auto weight_it = params.find("weight");
     if (weight_it == params.end()) {
-        throw std::invalid_argument("W8A8 pre_transpose requires weight");
+        throw std::invalid_argument("W8A8 weight packing requires weight");
     }
     auto source = weight_it->second;
     if (!source || source->device() != runtime.device() || source->ndim() != 2) {
-        throw std::invalid_argument("W8A8 pre_transpose weight geometry is invalid");
+        throw std::invalid_argument("W8A8 weight packing geometry is invalid");
     }
+    const auto output_channels = source->shape()[0];
+    const auto input_channels = source->shape()[1];
+    infinilm::runtime::Tensor exact_scale;
+    if (request_nz && std::getenv("INFINILM_DSV4_EXACT_NZ_SCALES") != nullptr
+        && input_channels % 16 == 0 && output_channels % 32 == 0 && params.count("weight_scale")) {
+        exact_scale = exact_bf16_scales(runtime, params.at("weight_scale"));
+    }
+    const bool use_nz = exact_scale || (request_nz && input_channels == 1024 && output_channels >= 8192 && output_channels % 32 == 0);
+    if (!use_nz && !pre_transpose) {
+        return nullptr;
+    }
+
+    // Ordinary linear layers can share their quantization configuration with
+    // routed and shared experts, whose checkpoint tensors retain their layout.
+    auto prepared_quant = std::make_shared<CompressedTensors>(get_config());
+    auto transposed = source->permute({1, 0});
+    infinilm::runtime::Tensor prepared;
     try {
-        const auto output_channels = source->shape()[0];
-        const auto input_channels = source->shape()[1];
-        const bool use_nz = false;
-        auto permuted = source->permute({1, 0});
-        infinilm::runtime::Tensor pending;
         if (use_nz) {
-            pending = permuted
-                          ->view({input_channels / 16, 16,
-                                  output_channels / 32, 32})
-                          ->permute({2, 0, 1, 3})
-                          ->contiguous(runtime);
+            prepared = transposed
+                           ->view({input_channels / 16, 16, output_channels / 32, 32})
+                           ->permute({2, 0, 1, 3})
+                           ->contiguous(runtime);
         } else {
-            pending = infinilm::runtime::Tensor::empty(
-                runtime, permuted->shape(), permuted->dtype());
-            pending->copy_from(runtime, permuted);
+            prepared = infinilm::runtime::Tensor::empty(
+                runtime, transposed->shape(), transposed->dtype());
+            prepared->copy_from(runtime, transposed);
         }
-        weight_it->second = pending;
-        weight_prepacked_ = true;
+        weight_it->second = prepared;
+        prepared_quant->weight_prepacked_ = true;
+        prepared_quant->exact_nz_scale_ = std::move(exact_scale);
     } catch (...) {
         const auto failure = std::current_exception();
         try {
@@ -407,7 +450,7 @@ std::shared_ptr<BaseQuantization> CompressedTensors::process_weights_after_loadi
         }
         std::rethrow_exception(failure);
     }
-    return std::const_pointer_cast<BaseQuantization>(shared_from_this());
+    return prepared_quant;
 }
 
 std::vector<SplitParam> CompressedTensors::split_params(

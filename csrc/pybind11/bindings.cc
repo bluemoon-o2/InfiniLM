@@ -38,6 +38,12 @@ PYBIND11_MODULE(_infinilm, m) {
             || !checkpoint_float(input->dtype()) || !checkpoint_float(output->dtype())) {
             throw std::invalid_argument("checkpoint Cast requires matching CPU shapes and FP32/FP16/BF16 tensors");
 }
+        // A checkpoint conversion cannot overwrite unread source bytes.
+        const auto src = reinterpret_cast<uintptr_t>(input->data());
+        const auto dst = reinterpret_cast<uintptr_t>(output->data());
+        if (input->numel() && (src <= dst ? dst - src < input->nbytes() : src - dst < output->nbytes())) {
+            throw std::invalid_argument("checkpoint Cast requires disjoint input and output storage");
+        }
         const infini::ops::Tensor input_view{input->view()};
         const infini::ops::Tensor output_view{output->view()};
         infini::ops::Cast::Call(input_view, output_view); }, py::arg("input"), py::arg("output"), py::call_guard<py::gil_scoped_release>());

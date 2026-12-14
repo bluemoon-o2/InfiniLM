@@ -53,6 +53,9 @@ struct AttentionMetadata {
     std::optional<infinilm::runtime::Tensor> slot_mapping;
     /// Device indices of each request's final prefill token.
     std::optional<infinilm::runtime::Tensor> last_token_ids;
+    // Original paging metadata for CPU-side prefill planning.
+    infinilm::runtime::Tensor host_input_offsets;
+    infinilm::runtime::Tensor host_total_sequence_lengths;
     /// Maximum query length in the current batch.
     size_t max_query_length{0};
     /// Maximum total sequence length in the current batch.
@@ -68,6 +71,10 @@ struct AttentionMetadata {
     std::optional<StaticDecodeHostDescription> static_decode_host;
     // Compiler-only warmup probe; cleared before recording and restored with metadata.
     bool *static_decode_recordable = nullptr;
+    bool masked_kv_slots = false;
+    bool packed_mtp_draft = false;
+    // All causal compressed keys fit in the indexer's top-k for this step.
+    infinilm::runtime::Tensor exhaustive_indices;
     std::optional<StaticPrefillHostDescription> static_prefill_host;
     // Exact compressed-output rows per ratio, set by the rank worker from
     // CPU past lengths. The vendor metadata op emits [-1,31] sentinel slots
@@ -111,6 +118,10 @@ struct MultiModalMetadata {
     // Flattened [start, end) token ranges in the current packed language sequence.
     std::optional<std::vector<size_t>> visual_token_ranges;
 };
+
+// Two positions per request must not reuse the one-token decode entry
+// whose total token count happens to match.
+inline constexpr size_t kDeepseekV4PackedVerifyQliKey = static_cast<size_t>(-1);
 
 struct DeepseekV4QliMetadataState {
     infinilm::runtime::Tensor tensor;

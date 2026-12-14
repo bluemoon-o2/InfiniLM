@@ -71,6 +71,9 @@ public:
         /// Preserve logits for every packed position for speculative/MTP callers.
         bool sample_all_positions{false};
         size_t logical_kv_upper_bound{0};
+        /// Optional device indices of draft tokens that need vocabulary logits.
+        std::optional<infinilm::runtime::Tensor> draft_logits_indices;
+        bool return_all_hidden_states{false};
     };
 
     struct Output {

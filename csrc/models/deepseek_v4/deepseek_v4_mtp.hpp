@@ -36,6 +36,7 @@ public:
                                      const infinilm::runtime::Tensor &hidden_states) const;
 
 private:
+    int64_t hc_sinkhorn_iters_{20};
     std::shared_ptr<DeepseekV4MLA> attn_;
     std::shared_ptr<infinilm::layers::RMSNorm> attn_norm_;
     std::shared_ptr<DeepseekV4MoE> ffn_;
@@ -44,7 +45,9 @@ private:
     std::shared_ptr<infinilm::layers::RMSNorm> hnorm_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> e_proj_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> h_proj_;
-    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> head_;
+    std::shared_ptr<infinilm::layers::linear::BaseLinear> head_;
+    size_t head_tp_size_{1};
+    infinicclComm_t head_tp_comm_{nullptr};
     std::shared_ptr<infinilm::layers::RMSNorm> norm_;
     std::shared_ptr<infinilm::layers::Embedding> emb_;
     infinilm::weights::Weight hc_attn_fn_;

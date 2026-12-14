@@ -18,6 +18,7 @@ from infinilm.kv_connector import (
 from infinilm.llm.model_runner.deepseek_v4_mtp_runner import DeepseekV4MtpRunner
 from infinilm.llm.model_runner.speculative_runner import SpeculativeRunner
 from infinilm.llm.nsa_paged_owner import freeze_model_input
+from infinilm.llm.scheduler import SchedulerOutput
 from infinilm.modeling_utils import load_model_state_dict_by_file
 from infinilm.processors import AutoInfinilmProcessor
 
@@ -67,6 +68,14 @@ class ModelRunner:
             logger.info("Using deterministic HCCL AIV mode for Ascend graph capture")
 
         hf_model_type = read_hf_config(config.model_path).get("model_type")
+        self.dsv4_split_prefill_decode = (
+            hf_model_type == "deepseek_v4"
+            and config.enable_mixed_batching
+            and config.num_draft_tokens == 1
+            and config.pipeline_parallel_size == 1
+            and config.kv_transfer_config is None
+            and os.environ.get("INFINILM_DSV4_SPLIT_MIXED_BATCH") == "1"
+        )
 
         self._nsa_paged_owner = (
             config.cache_type == "paged" and hf_model_type == "videonsa"
@@ -286,6 +295,23 @@ class ModelRunner:
         )
 
     def _model_forward(self, scheduler_output):
+        if (
+            getattr(self, "dsv4_split_prefill_decode", False)
+            and scheduler_output.is_prefill
+        ):
+            split = scheduler_output.num_decode_requests
+            if 0 < split < len(scheduler_output.scheduled_requests):
+                requests = scheduler_output.scheduled_requests
+                cache_ops = scheduler_output.speculative_cache_ops
+                decode = SchedulerOutput(
+                    requests[:split], speculative_cache_ops=cache_ops
+                )
+                prefill = SchedulerOutput(
+                    requests[split:], is_prefill=True, speculative_cache_ops=cache_ops
+                )
+                # The scheduler fills the remaining token budget with prefill
+                # after scheduling decode. Keep decode on its existing graph.
+                return self._model_forward(decode) + self._model_forward(prefill)
         nsa_owner = None
         if self._nsa_paged_owner:
             if self._nsa_scheduler is None:
@@ -293,6 +319,12 @@ class ModelRunner:
                     "NSA managed forward requires the actual bound Scheduler"
                 )
             nsa_owner = self._nsa_scheduler.take_nsa_owner_batch(scheduler_output)
+        if (
+            not self._nsa_paged_owner
+            and isinstance(self.speculative_runner, DeepseekV4MtpRunner)
+            and self.speculative_runner.can_reuse_decode_rows(scheduler_output)
+        ):
+            return self._model_forward_with_speculative(scheduler_output, None)
         # Build model inputs
         requests = scheduler_output.scheduled_requests
         first_params = requests[0].sampling_params if requests else self.config
@@ -311,9 +343,17 @@ class ModelRunner:
         if self._nsa_paged_owner:
             freeze_model_input(self.model_engine, nsa_owner, model_input, infinicore)
 
+        prime_chunked_prefill = (
+            isinstance(self.speculative_runner, DeepseekV4MtpRunner)
+            and self.speculative_runner.prime_prefill
+            and scheduler_output.is_prefill
+        )
         if (
             self.speculative_runner is not None
-            and not any(request.chunked_prefill_pending for request in requests)
+            and (
+                prime_chunked_prefill
+                or not any(request.chunked_prefill_pending for request in requests)
+            )
             and all(
                 request.sampling_params.top_k == 1
                 or request.sampling_params.top_p == 0.0

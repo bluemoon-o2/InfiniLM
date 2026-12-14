@@ -3,6 +3,7 @@
 #include "../../parallel/topology.hpp"
 #include "runtime/runtime.hpp"
 
+#include <cstdlib>
 #include <exception>
 #include <stdexcept>
 #include <string>
@@ -66,6 +67,22 @@ std::vector<infinilm::runtime::Tensor> allocate_chunked_layer_views(
 
 } // namespace
 
+size_t state_pool_blocks(size_t num_blocks) {
+    const char *raw = std::getenv("INFINILM_DSV4_STATE_BLOCKS");
+    if (raw == nullptr) {
+        return num_blocks;
+    }
+    const std::string text(raw);
+    if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos) {
+        throw std::invalid_argument("INFINILM_DSV4_STATE_BLOCKS must be a positive integer");
+    }
+    const size_t blocks = std::stoull(text);
+    if (blocks == 0 || blocks > num_blocks) {
+        throw std::invalid_argument("DeepSeek V4 state capacity exceeds the KV pool or is zero");
+    }
+    return blocks;
+}
+
 std::vector<infinilm::runtime::Tensor> allocate_cache_tensors(
     infinilm::runtime::Runtime &runtime,
     const engine::distributed::RankInfo &rank,
@@ -100,6 +117,7 @@ std::vector<infinilm::runtime::Tensor> allocate_cache_tensors(
         "index_head_dim", head_dim / 4);
     const size_t num_blocks = paged->num_blocks();
     const size_t block_size = paged->block_size();
+    const size_t state_blocks = state_pool_blocks(num_blocks);
     const auto state_block_size = [](const char *name, size_t fallback) {
         const char *raw = std::getenv(name);
         if (raw == nullptr) {
@@ -143,23 +161,28 @@ std::vector<infinilm::runtime::Tensor> allocate_cache_tensors(
     }
 
     const size_t local_layer_count = local_end - local_begin;
+    const auto shared_kv_shape = runtime.device().type() == infinilm::runtime::Device::Type::kAscend
+                                      && std::getenv("INFINILM_DSV4_SINGLE_PLANE_KV") != nullptr
+                                   ? infinilm::runtime::Shape{num_blocks, block_size, 1, head_dim}
+                                   : infinilm::runtime::Shape{2, num_blocks, block_size, 1, head_dim};
+
     auto sliding_views = allocate_chunked_layer_views(
         runtime, local_layer_count, 48,
-        {2, num_blocks, block_size, 1, head_dim}, dtype);
+        shared_kv_shape, dtype);
     auto compressed_views = allocate_chunked_layer_views(
         runtime, compressed_layers.size(), 48,
-        {2, num_blocks, block_size, 1, head_dim}, dtype);
+        shared_kv_shape, dtype);
     auto ratio4_state_views = allocate_chunked_layer_views(
         runtime, ratio4_layers.size(), 7,
-        {num_blocks * (block_size / state4_block_size), state4_block_size, 2 * q_lora_rank},
+        {state_blocks * (block_size / state4_block_size), state4_block_size, 2 * q_lora_rank},
         infinilm::runtime::DataType::kFloat32);
     auto ratio128_state_views = allocate_chunked_layer_views(
         runtime, ratio128_layers.size(), 14,
-        {num_blocks * (block_size / state128_block_size), state128_block_size, q_lora_rank},
+        {state_blocks * (block_size / state128_block_size), state128_block_size, q_lora_rank},
         infinilm::runtime::DataType::kFloat32);
     auto indexer_state_views = allocate_chunked_layer_views(
         runtime, ratio4_layers.size(), 28,
-        {num_blocks * (block_size / state4_block_size), state4_block_size, 4 * index_head_dim},
+        {state_blocks * (block_size / state4_block_size), state4_block_size, 4 * index_head_dim},
         infinilm::runtime::DataType::kFloat32);
     auto indexer_key_views = allocate_chunked_layer_views(
         runtime, ratio4_layers.size(), 56,

@@ -4,6 +4,9 @@
 #include "base_quantization.hpp"
 namespace infinilm::quantization {
 
+infinilm::runtime::Tensor exact_bf16_scales(
+    infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &source);
+
 class CompressedTensors : public BaseQuantization {
 public:
     explicit CompressedTensors(const nlohmann::json &quant_config)
@@ -70,7 +73,8 @@ public:
         bool pre_transpose, int split_dim) const override;
 
 private:
-    mutable bool weight_prepacked_{false};
+    bool weight_prepacked_{false};
+    infinilm::runtime::Tensor exact_nz_scale_;
 };
 
 } // namespace infinilm::quantization

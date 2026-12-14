@@ -87,6 +87,18 @@ public:
         std::optional<infinilm::runtime::Tensor> target_hidden_states;
         /// Sample logits at every packed input position instead of one token per request.
         bool sample_all_positions{false};
+        /// Run the checkpoint MTP layer on this forward's hidden states with the
+        /// just-sampled tokens and return the greedy draft in Output::draft_ids.
+        bool fuse_mtp_draft{false};
+        std::optional<std::vector<int64_t>> mtp_prefill_next_tokens;
+        /// After sampling, write the MTP KV for this forward's positions by
+        /// running the MTP layer on the shifted sampled tokens.
+        bool fuse_mtp_refresh{false};
+        /// Verify one pending token per request and run the next greedy draft
+        /// in the same rank submission with device-resident sampled IDs.
+        bool fuse_packed_mtp_proposal{false};
+        /// Single-token draft rows bound to the same speculative reservation.
+        std::shared_ptr<const Input> packed_proposal_input;
 
         float temperature{1};
 
@@ -110,13 +122,15 @@ public:
             bool snapshot_static_sequence_lengths = false,
             bool preserve_target_hidden_device = false,
             size_t logical_kv_upper_bound = 0,
-            std::shared_ptr<const nsa::Proof> nsa_owner = {}) const;
+            std::shared_ptr<const nsa::Proof> nsa_owner = {},
+            bool retain_host_graph_inputs = false) const;
     };
 
     struct Output {
         infinilm::runtime::Tensor output_ids;
         infinilm::runtime::Tensor logits;
         infinilm::runtime::Tensor hidden_states;
+        infinilm::runtime::Tensor draft_ids;
         // Present only after this forward actually submitted the selected plan.
         std::optional<infinilm::execution::graph::Graph::ExecutionReport> graph_execution;
         const char *eager_reason = "graphs_disabled";

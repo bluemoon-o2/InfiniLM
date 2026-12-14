@@ -30,6 +30,10 @@ constexpr size_t cache_index(size_t layer_idx, CacheSlot slot) {
     return layer_idx * kCacheSlotsPerLayer + static_cast<size_t>(slot);
 }
 
+// Physical state capacity in base KV pages. Logical graph table widths
+// continue to cover the full sequence, including evicted prefixes.
+size_t state_pool_blocks(size_t num_blocks);
+
 std::vector<infinilm::runtime::Tensor> allocate_cache_tensors(
     infinilm::runtime::Runtime &runtime,
     const engine::distributed::RankInfo &rank,

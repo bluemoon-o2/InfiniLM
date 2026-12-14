@@ -6,6 +6,7 @@ import logging
 import os
 import queue
 import threading
+from collections import deque
 from contextlib import ExitStack, contextmanager
 from typing import List, Optional
 
@@ -24,7 +25,7 @@ class _SpeculativeCacheReservation:
 
     def __init__(self, ops):
         self.ops = ops
-        self.rows = []  # (request, base length, original table, provisional table, draft count)
+        self.rows = []  # (request, base length, original tables, provisional tables, count)
         self.submitted = False
         self.completed = False
 
@@ -59,25 +60,34 @@ class _SpeculativeCacheReservation:
         with ExitStack() as locks:
             for req, _, _, _, _ in self.rows:
                 locks.enter_context(req._terminal_lock)
-            for req, base, original, _, _ in self.rows:
-                if (
-                    self.ops._scheduler._active_requests.get(req.request_id) is not req
-                    or req.get_total_length() != base
-                    or tuple(req.block_table) != original
-                ):
+            for req, base, originals, _, _ in self.rows:
+                if self.ops._scheduler._active_requests.get(req.request_id) is not req:
                     raise RuntimeError(
                         "verification request changed before cache publication"
                     )
+                if req.get_total_length() != base:
+                    raise RuntimeError(
+                        "verification request length changed before cache publication"
+                    )
+                for field_name, original in originals.items():
+                    if tuple(getattr(req, field_name)) != original:
+                        raise RuntimeError(
+                            "verification request cache table changed before publication"
+                        )
             lengths = [
                 base if req.is_aborted() else length
                 for (req, base, _, _, _), length in zip(self.rows, keep_lengths)
             ]
-            tables = self.ops._cache_manager.truncate_blocks_many(
-                [table for _, _, _, table, _ in self.rows], lengths
-            )
-            for (req, _, _, _, _), table in zip(self.rows, tables):
-                req.block_table = table
-                req.num_blocks = len(table)
+            tables_by_field = {}
+            for manager, field_name in self.ops._cache_groups():
+                tables_by_field[field_name] = manager.truncate_blocks_many(
+                    [tables[field_name] for _, _, _, tables, _ in self.rows],
+                    lengths,
+                )
+            for row_index, (req, _, _, _, _) in enumerate(self.rows):
+                for field_name, tables in tables_by_field.items():
+                    setattr(req, field_name, tables[row_index])
+                req.num_blocks = len(req.block_table)
                 req.slot_mapping = []
             self.ops._pending = None
 
@@ -94,15 +104,25 @@ class SpeculativeCacheOps:
         if self._pending is not None:
             raise RuntimeError("speculative verification still owns cache reservations")
 
+    def _cache_groups(self):
+        if getattr(self._scheduler, "enable_deepseek_v4_cache", False):
+            return self._scheduler._deepseek_v4_cache_groups()
+        return [(self._cache_manager, "block_table")]
+
     @contextmanager
-    def verify_batch(self, candidates):
+    def reserve_batch(self, candidates, counts):
         self._scheduler._ensure_scheduler_thread()
+        if len(candidates) != len(counts):
+            raise ValueError("one reservation count is required per candidate")
         requests = [candidate["req"] for candidate in candidates]
         if not requests:
-            raise ValueError("verification requires a non-empty batch")
+            raise ValueError("reservation requires a non-empty batch")
         if len({id(req) for req in requests}) != len(requests):
-            raise ValueError("verification batch repeats a request")
-        for candidate in candidates:
+            raise ValueError("reservation batch repeats a request")
+        groups = self._cache_groups()
+        for candidate, count in zip(candidates, counts):
+            if type(count) is not int or count <= 0:
+                raise ValueError("reservation counts must be positive integers")
             req = candidate["req"]
             if (
                 self._scheduler._active_requests.get(req.request_id) is not req
@@ -110,47 +130,77 @@ class SpeculativeCacheOps:
                 or candidate["base_len"] != req.get_total_length()
             ):
                 raise RuntimeError(
-                    "verification requires current Scheduler request ownership"
+                    "reservation requires current Scheduler request ownership"
                 )
-            self._cache_manager._validate_truncate_blocks(
-                req.block_table, candidate["base_len"]
-            )
+            for manager, field_name in groups:
+                manager._validate_truncate_blocks(
+                    getattr(req, field_name), candidate["base_len"]
+                )
+
         batch = _SpeculativeCacheReservation(self)
         self._pending = batch
         try:
-            for candidate in candidates:
+            for candidate, count in zip(candidates, counts):
                 req, base = candidate["req"], candidate["base_len"]
-                count = len(candidate["draft_tokens"])
-                original = tuple(req.block_table)
-                table, slots = self._cache_manager.append_slots(
-                    list(original), base + 1, count
-                )
-                batch.rows.append((req, base, original, tuple(table), count))
-                candidate["block_table"] = table
-                candidate["slot_mapping"] = slots
-            slots = [slot for row in candidates for slot in row["slot_mapping"]]
+                originals = {
+                    field_name: tuple(getattr(req, field_name))
+                    for _, field_name in groups
+                }
+                tables = {}
+                try:
+                    for manager, field_name in groups:
+                        table, slots = manager.append_slots(
+                            list(originals[field_name]), base + 1, count
+                        )
+                        tables[field_name] = table
+                        if field_name == "block_table":
+                            candidate["slot_mapping"] = slots
+                except BaseException:
+                    for manager, field_name in groups:
+                        table = tables.get(field_name)
+                        if table is None:
+                            continue
+                        original_size = len(originals[field_name])
+                        manager.release_provisional_blocks(table[original_size:])
+                    raise
+                candidate["cache_tables"] = tables
+                candidate["block_table"] = tables["block_table"]
+                batch.rows.append((req, base, originals, tables, count))
+
+            slots = [
+                slot for candidate in candidates for slot in candidate["slot_mapping"]
+            ]
             if len(slots) != len(set(slots)):
                 raise RuntimeError("verification batch overlaps writable cache slots")
             batch.rows = tuple(batch.rows)
             yield batch
             if self._pending is batch:
-                raise RuntimeError("verification batch exited without a commit")
+                raise RuntimeError("reservation exited without a commit")
         finally:
             if self._pending is batch:
                 if batch.submitted and not batch.completed:
-                    # Native failure is not proof of stream/collective quiescence.
-                    # Retain original and provisional pages and prevent reuse.
                     self._scheduler._completion_failed = True
                 else:
                     try:
-                        self._cache_manager.truncate_blocks_many(
-                            [table for _, _, _, table, _ in batch.rows],
-                            [base for _, base, _, _, _ in batch.rows],
-                        )
+                        lengths = [base for _, base, _, _, _ in batch.rows]
+                        for manager, field_name in groups:
+                            manager.truncate_blocks_many(
+                                [
+                                    tables[field_name]
+                                    for _, _, _, tables, _ in batch.rows
+                                ],
+                                lengths,
+                            )
                     except BaseException:
                         self._scheduler._completion_failed = True
                         raise
                     self._pending = None
+
+    @contextmanager
+    def verify_batch(self, candidates):
+        counts = [len(candidate["draft_tokens"]) for candidate in candidates]
+        with self.reserve_batch(candidates, counts) as batch:
+            yield batch
 
 
 class SchedulerOutput:
@@ -199,6 +249,8 @@ class Scheduler:
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
         enable_deepseek_v4_cache: bool = False,
+        decode_query_budget: int = 1,
+        decode_lookahead_tokens: int = 1,
     ):
         if nsa_owner_pool_epoch is not None and (
             connector is not None or has_mamba_cache
@@ -240,6 +292,7 @@ class Scheduler:
             ),
         )
         self.enable_deepseek_v4_cache = enable_deepseek_v4_cache
+        self._compact_v4_state = False
         self.swa_cache_manager = None
         self.ratio4_cache_manager = None
         self.ratio128_cache_manager = None
@@ -271,14 +324,31 @@ class Scheduler:
             )
             if block_size % state4_block_size or block_size % state128_block_size:
                 raise ValueError("DeepSeek V4 state block sizes must divide block_size")
+            state_blocks = int(os.getenv("INFINILM_DSV4_STATE_BLOCKS", str(num_blocks)))
+            self._compact_v4_state = state_blocks != num_blocks
+            if self._compact_v4_state:
+                # Reserve a null page, a full scheduling step, and the largest
+                # live window plus a partially occupied page for every row.
+                step = max(max_num_batched_tokens, chunked_prefill_size or 0)
+                required = step + max_batch_size * (128 + block_size) + block_size
+                if (
+                    not chunked_prefill_size
+                    or connector is not None
+                    or nsa_owner_pool_epoch is not None
+                    or state_blocks > num_blocks
+                    or state_blocks * block_size < required
+                ):
+                    raise ValueError(
+                        "DeepSeek V4 state pool must cover chunked prefill and active windows"
+                    )
             self.state4_cache_manager = SlidingWindowBlockManager(
-                num_blocks * (block_size // state4_block_size),
+                state_blocks * (block_size // state4_block_size),
                 state4_block_size,
                 8,
                 reserve_null_block=True,
             )
             self.state128_cache_manager = SlidingWindowBlockManager(
-                num_blocks * (block_size // state128_block_size),
+                state_blocks * (block_size // state128_block_size),
                 state128_block_size,
                 128,
                 reserve_null_block=True,
@@ -292,6 +362,8 @@ class Scheduler:
         self.speculative_cache_ops = SpeculativeCacheOps(self)
         self.block_size = block_size
         self.max_num_batched_tokens = max_num_batched_tokens
+        self._decode_query_budget = decode_query_budget
+        self._decode_lookahead_tokens = decode_lookahead_tokens
         self._decode_admission_sequence = 0
         self._decode_priority = {}
         self._paused_running_requests: List[InferenceRequest] = []
@@ -302,6 +374,15 @@ class Scheduler:
         )
         self.connector = connector
         self.enable_prefix_caching = enable_prefix_caching
+        self._incremental_deepseek_v4_kv = (
+            enable_deepseek_v4_cache
+            and connector is None
+            and os.environ.get("INFINILM_DSV4_INCREMENTAL_KV") == "1"
+        )
+        self._preempted_v4: deque[InferenceRequest] = deque()
+        self._pack_deepseek_v4_prefill = enable_deepseek_v4_cache and (
+            os.environ.get("INFINILM_DSV4_PACK_CHUNKED_PREFILL") == "1"
+        )
         # Chunked prefill: cap one request's prefill step at this many
         # tokens (block aligned). 0 disables chunking, preserving the
         # "a single request always makes progress" behavior. Disabled
@@ -522,14 +603,29 @@ class Scheduler:
         scheduled_requests = []
         seen_request_objects = set()
         retry_whole = self._whole_prefill_retry is not None
+        preempted_before_decode = len(self._preempted_v4)
         if self.enable_mixed_batching and not retry_whole:
             self._schedule_running(
                 scheduled_requests,
                 seen_request_objects,
-                min(self.max_batch_size, self.max_num_batched_tokens),
+                min(
+                    self.max_batch_size,
+                    self.max_num_batched_tokens // self._decode_query_budget,
+                ),
             )
         num_decode_requests = len(scheduled_requests)
-        current_num_batched_tokens = num_decode_requests
+        current_num_batched_tokens = num_decode_requests * self._decode_query_budget
+        decode_lookahead = ()
+        if self._incremental_deepseek_v4_kv and self._decode_lookahead_tokens:
+            decode_lookahead = tuple(
+                sum(
+                    (req.get_total_length() + self._decode_lookahead_tokens - 1)
+                    // manager.block_size
+                    - (req.get_total_length() - 1) // manager.block_size
+                    for req in scheduled_requests
+                )
+                for manager, _ in self._deepseek_v4_cache_groups()
+            )
         # These decode rows have left the running queue. Admission must still
         # reserve their remaining KV pages when admitting a new prefill.
         current_prefill_extra_blocks = sum(
@@ -549,7 +645,11 @@ class Scheduler:
         )
 
         # Process Waiting queue (prefill phase)
-        waiting_to_inspect = 0 if skip_waiting else self.waiting_queue.sync_q.qsize()
+        waiting_to_inspect = (
+            0
+            if skip_waiting or len(self._preempted_v4) > preempted_before_decode
+            else self.waiting_queue.sync_q.qsize() + len(self._preempted_v4)
+        )
         if retry_whole:
             waiting_to_inspect += 1
         while (
@@ -562,6 +662,8 @@ class Scheduler:
                 if self._whole_prefill_retry is not None:
                     req = self._whole_prefill_retry
                     self._whole_prefill_retry = None
+                elif self._preempted_v4:
+                    req = self._preempted_v4.popleft()
                 else:
                     req = self.waiting_queue.sync_q.get_nowait()
                 self._dequeued_request = req
@@ -588,13 +690,13 @@ class Scheduler:
                 >= self.max_batch_size
             ):
                 request_blocks = (
-                    req.get_prompt_length()
+                    req.get_prefill_length()
                     + req.sampling_params.max_tokens
                     + self.block_size
                     - 1
                 ) // self.block_size
                 prompt_blocks = (
-                    req.get_prompt_length() + self.block_size - 1
+                    req.get_prefill_length() + self.block_size - 1
                 ) // self.block_size
                 prompt_heavy = prompt_blocks > 1
                 long_output = request_blocks > max(1, self.max_batch_size // 3)
@@ -633,7 +735,7 @@ class Scheduler:
                             cached_block_table,
                             num_local_computed_tokens,
                         ) = self.cache_manager.get_computed_blocks(
-                            req.block_hashes, req.get_prompt_length() - 1
+                            req.block_hashes, req.get_prefill_length() - 1
                         )
                     else:
                         cached_block_table = []
@@ -654,9 +756,9 @@ class Scheduler:
                 )
                 num_computed_tokens = min(
                     available_cached_tokens,
-                    max(req.get_prompt_length() - 1, 0),
+                    max(req.get_prefill_length() - 1, 0),
                 )
-                num_new_tokens = req.get_prompt_length() - num_computed_tokens
+                num_new_tokens = req.get_prefill_length() - num_computed_tokens
 
                 # Chunked prefill: cap this step's tokens at the
                 # chunk size (block aligned). The rest of the prompt
@@ -676,7 +778,7 @@ class Scheduler:
                     num_tokens_this_step = (
                         num_scheduled_tokens
                         if num_scheduled_tokens is not None
-                        else req.get_prompt_length() - num_computed_tokens
+                        else req.get_prefill_length() - num_computed_tokens
                     )
                     if self._exceeds_token_budget(
                         current_num_batched_tokens,
@@ -717,6 +819,7 @@ class Scheduler:
                         if num_scheduled_tokens is not None
                         else num_new_tokens,
                         num_computed_tokens,
+                        decode_lookahead,
                     )
                     if self.enable_deepseek_v4_cache
                     else self.cache_manager.allocate_slots(
@@ -736,6 +839,8 @@ class Scheduler:
                     if num_local_computed_tokens > 0:
                         self.cache_manager.free_blocks(cached_block_table)
                     deferred_requests.append(req)
+                    if self._incremental_deepseek_v4_kv:
+                        continue
                     break
                 req_blocks, slot_mapping = allocation
 
@@ -760,7 +865,8 @@ class Scheduler:
                 req.num_computed_tokens = num_computed_tokens
                 req.num_scheduled_tokens = num_scheduled_tokens
                 req.chunked_prefill_pending = num_scheduled_tokens is not None and (
-                    num_computed_tokens + num_scheduled_tokens < req.get_prompt_length()
+                    num_computed_tokens + num_scheduled_tokens
+                    < req.get_prefill_length()
                 )
 
                 if self.connector is not None:
@@ -779,7 +885,7 @@ class Scheduler:
                 # up by the processor via num_local_cached_tokens.
                 load_kv_async = False
                 computed_start = req.num_computed_tokens
-                remaining = req.get_prompt_length() - computed_start
+                remaining = req.get_prefill_length() - computed_start
                 num_scheduled = self._prefill_step_size(
                     remaining, current_num_batched_tokens
                 )
@@ -791,7 +897,9 @@ class Scheduler:
                     deferred_requests.append(req)
                     break
                 allocation = (
-                    self._allocate_deepseek_v4_slots(req, num_scheduled, computed_start)
+                    self._allocate_deepseek_v4_slots(
+                        req, num_scheduled, computed_start, decode_lookahead
+                    )
                     if self.enable_deepseek_v4_cache
                     else self.cache_manager.allocate_slots(
                         num_scheduled,
@@ -816,12 +924,12 @@ class Scheduler:
                 req.num_local_cached_tokens = computed_start
                 req.num_scheduled_tokens = num_scheduled
                 req.chunked_prefill_pending = (
-                    computed_start + num_scheduled < req.get_prompt_length()
+                    computed_start + num_scheduled < req.get_prefill_length()
                 )
             else:
                 load_kv_async = False
                 num_tokens_this_step = (
-                    req.get_prompt_length() - req.num_local_cached_tokens
+                    req.get_prefill_length() - req.num_local_cached_tokens
                 )
                 if self._exceeds_token_budget(
                     current_num_batched_tokens,
@@ -847,20 +955,16 @@ class Scheduler:
                 num_tokens_this_step = req.num_scheduled_tokens
             else:
                 num_tokens_this_step = (
-                    req.get_prompt_length() - req.num_local_cached_tokens
+                    req.get_prefill_length() - req.num_local_cached_tokens
                 )
             current_num_batched_tokens += num_tokens_this_step
 
             req.status = RequestStatus.RUNNING
             if self.single_prefill_step or (
                 self.dynamic_single_prefill_min_tokens > 0
-                and req.get_prompt_length() >= self.dynamic_single_prefill_min_tokens
+                and req.get_prefill_length() >= self.dynamic_single_prefill_min_tokens
             ):
                 break
-
-        if deferred_requests:
-            for req in deferred_requests:
-                self.waiting_queue.sync_q.put(req)
 
         for prefilled_request in scheduled_requests:
             if prefilled_request.request_id not in self._decode_priority:
@@ -874,6 +978,25 @@ class Scheduler:
             self._schedule_running(
                 scheduled_requests, seen_request_objects, self.max_batch_size
             )
+
+        if self._incremental_deepseek_v4_kv and not scheduled_requests:
+            # With no decode rows to preempt, partial prefills can pin every
+            # page while each waits for its next chunk. Give the oldest one
+            # room to finish before retrying the lowest-priority prefix.
+            blocked = [req for req in deferred_requests if req.chunked_prefill_pending]
+            if len(blocked) >= 2:
+                victim = max(
+                    reversed(blocked),
+                    key=lambda req: self._decode_priority.get(
+                        req.request_id, float("inf")
+                    ),
+                )
+                self._reset_v4_cache(victim)
+                deferred_requests.remove(victim)
+                deferred_requests.append(victim)
+
+        for req in deferred_requests:
+            self.waiting_queue.sync_q.put(req)
 
         # Promote completed remote KV transfers (lower priority than running queue).
         # Cleanup (is_finished, failed re-queue) runs unconditionally; batch append only if slots remain.
@@ -943,14 +1066,21 @@ class Scheduler:
             return remaining
         size = min(remaining, self.chunked_prefill_size)
         budget = self.max_num_batched_tokens - used
-        if self.enable_mixed_batching and size > budget:
-            # Only full pages can be resumed. A final slice can be shorter.
+        if (
+            self.enable_mixed_batching or self._pack_deepseek_v4_prefill
+        ) and size > budget:
+            # Align an intermediate slice. A final slice may be shorter.
             aligned = budget // self.block_size * self.block_size
             if aligned > 0:
                 return aligned
         return size
 
     def _schedule_running(self, scheduled_requests, seen_request_objects, limit):
+        if self._incremental_deepseek_v4_kv:
+            self._schedule_v4_incremental_decode(
+                scheduled_requests, seen_request_objects, limit
+            )
+            return
         # Process Running queue (decode phase)
         running_requests = []
         while True:
@@ -994,6 +1124,98 @@ class Scheduler:
             req.num_blocks = len(req.block_table)
             req.num_local_cached_tokens = req.get_total_length() - 1
             scheduled_requests.append(req)
+
+    def _schedule_v4_incremental_decode(self, scheduled, seen, limit):
+        requests = [
+            self.running_queue.sync_q.get_nowait()
+            for _ in range(self.running_queue.sync_q.qsize())
+        ]
+        requests.sort(key=lambda req: self._decode_priority[req.request_id])
+        remaining = deque(requests)
+        groups = self._deepseek_v4_cache_groups()
+        lookahead = [0] * len(groups)
+        try:
+            while remaining and len(scheduled) < limit:
+                request = remaining.popleft()
+                self._dequeued_request = request
+                if id(request) in seen:
+                    raise RuntimeError("paged request appeared twice in one schedule")
+                seen.add(id(request))
+                self._claim_request(request)
+                if request.is_finished():
+                    self.complete_requests([request])
+                    self._dequeued_request = None
+                    continue
+
+                length = request.get_total_length()
+                needed = [
+                    max(
+                        0,
+                        (
+                            length
+                            + self._decode_lookahead_tokens
+                            + manager.block_size
+                            - 1
+                        )
+                        // manager.block_size
+                        - len(getattr(request, field_name)),
+                    )
+                    for manager, field_name in groups
+                ]
+                while True:
+                    enough = all(
+                        extra + booking <= manager.get_num_free_blocks()
+                        or extra + booking <= manager.get_total_usable_blocks()
+                        for extra, booking, (manager, _) in zip(
+                            needed, lookahead, groups
+                        )
+                    )
+                    if enough:
+                        break
+                    victim = remaining.pop() if remaining else request
+                    self._claim_request(victim)
+                    if victim.is_finished():
+                        self.complete_requests([victim])
+                    else:
+                        self._preempt_v4_request(victim)
+                    if victim is request:
+                        break
+
+                if enough:
+                    request.block_table, slot = self._append_deepseek_v4_slots(request)
+                    request.slot_mapping = [slot]
+                    request.num_blocks = len(request.block_table)
+                    request.num_local_cached_tokens = length - 1
+                    scheduled.append(request)
+                    for index, (manager, _) in enumerate(groups):
+                        lookahead[index] += (
+                            length + self._decode_lookahead_tokens - 1
+                        ) // manager.block_size - (length - 1) // manager.block_size
+                self._dequeued_request = None
+        finally:
+            for request in remaining:
+                self.running_queue.sync_q.put_nowait(request)
+
+    def _reset_v4_cache(self, request):
+        # A partial prefill keeps its original replay boundary (or None for
+        # a new prompt). Only preempting a decode establishes a new boundary.
+        self._free_deepseek_v4_tables(request)
+        request.num_computed_tokens = 0
+        request.num_local_cached_tokens = 0
+        request.num_cache_indexed_blocks = 0
+        request.num_scheduled_tokens = None
+        request.num_blocks = 0
+        request.slot_mapping = []
+        request.chunked_prefill_pending = False
+        request.status = RequestStatus.WAITING
+
+    def _preempt_v4_request(self, request):
+        self._reset_v4_cache(request)
+        request.kv_recompute_until = request.get_total_length() - 1
+        self._preempted_v4.appendleft(request)
+        logger.debug(
+            "Preempted DeepSeek V4 request %s for KV capacity", request.request_id
+        )
 
     def update_waiting_for_remote_kv(self, request: InferenceRequest):
         self.remote_kv_requests.pop(request.request_id, None)
@@ -1157,6 +1379,7 @@ class Scheduler:
                 self._dequeued_request = None
 
         self._whole_prefill_retry = None
+        self._preempted_v4.clear()
         active = list(self._active_requests.values())
         for req in active:
             finalize_request(req)
@@ -1182,20 +1405,33 @@ class Scheduler:
         request: InferenceRequest,
         num_new_tokens: int,
         num_computed_tokens: int,
+        decode_lookahead: tuple[int, ...] = (),
     ):
         allocations = []
-        for manager, field_name in self._deepseek_v4_cache_groups():
+        for index, (manager, field_name) in enumerate(self._deepseek_v4_cache_groups()):
+            allocation_options = (
+                {"allow_partial_last_block": True}
+                if field_name in ("ratio4_block_table", "ratio128_block_table")
+                else {}
+            )
             allocation = manager.allocate_slots(
                 num_new_tokens,
                 num_computed_tokens=num_computed_tokens,
                 cached_block_table=getattr(request, field_name),
+                **allocation_options,
             )
-            if allocation is None:
-                return None
-            allocations.append((field_name, allocation))
+            if allocation is not None:
+                allocations.append((manager, field_name, allocation))
+                reserve = decode_lookahead[index] if decode_lookahead else 0
+                if not reserve or manager.get_total_usable_blocks() >= reserve:
+                    continue
+            for previous_manager, previous_field, (table, _) in allocations:
+                original_size = len(getattr(request, previous_field))
+                previous_manager.release_provisional_blocks(table[original_size:])
+            return None
 
-        main_table, slot_mapping = allocations[0][1]
-        for field_name, (table, _) in allocations:
+        main_table, slot_mapping = allocations[0][2]
+        for _, field_name, (table, _) in allocations:
             setattr(request, field_name, table)
         return main_table, slot_mapping
 
@@ -1224,6 +1460,38 @@ class Scheduler:
             (self.state128_cache_manager, "state128_block_table"),
         ]
 
+    def _deepseek_v4_reserved_blocks(self, manager, field_name, request):
+        """Return future blocks needed by a full-sequence DSV4 cache table."""
+        max_tokens = request.sampling_params.max_tokens
+        if max_tokens is None:
+            # Unbounded generation has no budget; only let it consume a pool
+            # that is otherwise idle.
+            return manager.get_total_usable_blocks()
+        total_tokens = request.get_prompt_length() + int(max_tokens)
+        required_blocks = (total_tokens + manager.block_size - 1) // manager.block_size
+        return max(required_blocks - len(getattr(request, field_name)), 0)
+
+    def _deepseek_v4_has_reserved_capacity(self, request):
+        """Check full prompt/output capacity for non-sliding DSV4 tables."""
+        for manager, field_name in (
+            (self.ratio4_cache_manager, "ratio4_block_table"),
+            (self.ratio128_cache_manager, "ratio128_block_table"),
+        ):
+            required = self._deepseek_v4_reserved_blocks(manager, field_name, request)
+            for live_request in self._active_requests.values():
+                if (
+                    live_request is request
+                    or live_request.is_finished()
+                    or not getattr(live_request, field_name)
+                ):
+                    continue
+                required += self._deepseek_v4_reserved_blocks(
+                    manager, field_name, live_request
+                )
+            if required > manager.get_total_usable_blocks():
+                return False
+        return True
+
     def can_accept_request(
         self,
         request: InferenceRequest,
@@ -1238,7 +1506,49 @@ class Scheduler:
             return False
 
         if self.enable_deepseek_v4_cache:
-            prompt_tokens = request.get_prompt_length()
+            if self._compact_v4_state:
+                # Chunked requests retain a live window even in the waiting
+                # queue. Bound all such owners, including pending replays.
+                owners = sum(
+                    1
+                    for live in self._active_requests.values()
+                    if live is not request
+                    and live.block_table
+                    and not live.is_finished()
+                )
+                if owners >= self.max_batch_size:
+                    return False
+            if self._incremental_deepseek_v4_kv:
+                for manager, field_name in (
+                    (self.ratio4_cache_manager, "ratio4_block_table"),
+                    (self.ratio128_cache_manager, "ratio128_block_table"),
+                ):
+                    need = 0
+                    for live in self._active_requests.values():
+                        table = getattr(live, field_name)
+                        if live is not request and (live.is_finished() or not table):
+                            continue
+                        length = live.get_prefill_length()
+                        # Leave the outstanding token and one draft position for
+                        # running requests and for this request after replay.
+                        if live.kv_recompute_until is not None or (
+                            live is not request and not live.chunked_prefill_pending
+                        ):
+                            length = (
+                                live.get_total_length() + self._decode_lookahead_tokens
+                            )
+                        pages = (length + manager.block_size - 1) // manager.block_size
+                        need += max(0, pages - len(table))
+                    if need > manager.get_total_usable_blocks():
+                        return False
+            elif not self._deepseek_v4_has_reserved_capacity(request):
+                return False
+            prompt_tokens = request.get_prefill_length()
+            if (
+                self._incremental_deepseek_v4_kv
+                and self.chunked_prefill_size is not None
+            ):
+                prompt_tokens = min(prompt_tokens, self.chunked_prefill_size)
             requirements = (
                 (prompt_tokens + 31) // 32,
                 (prompt_tokens + 127) // 128,

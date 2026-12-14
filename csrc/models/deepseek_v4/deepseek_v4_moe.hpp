@@ -60,10 +60,14 @@ private:
 
 class DeepseekV4Expert final : public infinilm::weights::ModelWeights {
 public:
-    DeepseekV4Expert(const std::shared_ptr<DeepseekV4ExpertBank> &bank,
+    DeepseekV4Expert(infinilm::runtime::Runtime &runtime,
+                     const std::shared_ptr<DeepseekV4ExpertBank> &bank,
                      size_t expert_index,
                      const std::shared_ptr<infinilm::config::ModelConfig> &model_config,
                      const engine::distributed::RankInfo &rank_info);
+
+    void process_weights_after_loading(
+        infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states,
@@ -78,6 +82,14 @@ private:
     infinilm::weights::Weight w2_scale_;
     infinilm::weights::Weight w3_;
     infinilm::weights::Weight w3_scale_;
+    double shared_swiglu_limit_{0.0};
+    infinilm::weights::Weight fused_gate_up_;
+    infinilm::weights::Weight fused_gate_up_scale_;
+    infinilm::runtime::Tensor fused_gate_up_nz_;
+    infinilm::runtime::Tensor shared_down_nz_;
+    infinilm::runtime::Tensor fused_gate_up_nz_scale_;
+    infinilm::runtime::Tensor shared_down_nz_scale_;
+    bool fused_gate_up_ready_{false};
 };
 
 class DeepseekV4MoE final : public infinilm::weights::ModelWeights {

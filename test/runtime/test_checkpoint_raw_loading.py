@@ -712,6 +712,21 @@ class RawCheckpointLoadingTest(unittest.TestCase):
                     ctypes.string_at(tensors["indices"].data_ptr(), 4), integer
                 )
 
+    def test_fp16_checkpoint_without_native_cpu_allocator(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("optional Torch checkpoint bridge unavailable")
+
+        source = torch.tensor([-1.75, 0.0, 0.5, 1.25], dtype=torch.float16)
+        borrowed = loading._borrow_checkpoint_tensor(source)
+        with patch.object(infinicore, "get_device_count", return_value=0):
+            out = loading._cast_checkpoint_tensor(borrowed, infinicore.float32)
+        self.assertEqual(
+            ctypes.string_at(out.data_ptr(), 16),
+            struct.pack("<4f", -1.75, 0, 0.5, 1.25),
+        )
+
     def test_checkpoint_cast_rejects_bad_contract_before_writing(self):
         from infinilm.lib import _infinilm
 
