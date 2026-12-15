@@ -27,7 +27,8 @@
 
 namespace infinilm::v2 {
 struct ExecutionTicket;
-}
+class RankGraphRunner;
+} // namespace infinilm::v2
 namespace infinilm::v2::engine {
 namespace distributed = ::infinilm::engine::distributed;
 namespace nsa = ::infinilm::engine::nsa;
@@ -133,7 +134,7 @@ public:
                RankBarrier *barrier,
                bool enable_graph_compiling,
                backends::AttentionBackend attention_backend,
-               std::uint64_t nsa_pool_epoch = 0);
+               std::uint64_t nsa_pool_epoch = 0, std::optional<size_t> cuda_graph_max_bs = std::nullopt, std::vector<size_t> prefill_graph_tokens = {}, bool padded_full = false);
 
     void wait_for_init();
 
@@ -146,6 +147,7 @@ public:
     void load_params(const std::unordered_map<std::string, infinilm::runtime::Tensor> &params, bool strict = true);
 
     void process_weights_after_loading();
+    size_t kv_page_budget(double fraction) const;
     void validate_w4_weights();
     void prepare_w4_weights();
     void commit_w4_weights();
@@ -210,7 +212,11 @@ private:
 
     // Graph Compiling
     bool enable_graph_compiling_;
-    std::unique_ptr<GraphCompiler> compiler_;
+    std::optional<size_t> cuda_graph_max_bs_;
+    std::vector<size_t> prefill_graph_tokens_;
+    bool padded_full_;
+    size_t initial_free_bytes_{}, loaded_free_bytes_{}, kv_page_bytes_{};
+    std::unique_ptr<RankGraphRunner> graph_runner_;
     StaticDecodeMetadata static_decode_metadata_;
     // Worker-owned cache configuration; refreshed only after model/cache creation.
     std::optional<FinitePagedDecodeProfile> finite_paged_decode_profile_;

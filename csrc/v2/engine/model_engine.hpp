@@ -37,7 +37,7 @@ public:
         std::optional<infinilm::runtime::DataType> kv_cache_dtype = std::nullopt,
         bool use_mla = false,
         const std::string &weight_load_mode = "async",
-        bool pre_transpose = false);
+        bool pre_transpose = false, std::optional<size_t> cuda_graph_max_bs = std::nullopt, std::vector<size_t> prefill_graph_tokens = {}, bool padded_full = false);
 
     // Load a parameter to all workers (each can extract its shard inside RankWorker)
     void load_param(const std::string &name, const infinilm::runtime::Tensor &param);
@@ -64,7 +64,7 @@ public:
     // Readonly real VideoNSA raw-pool lifetime; never a tensor pointer.
     std::uint64_t get_nsa_pool_epoch();
 
-    ~InferEngine();
+    virtual ~InferEngine();
 
     const distributed::DistConfig &get_dist_config() const;
 
@@ -72,6 +72,7 @@ public:
     std::unique_ptr<cache::CacheConfig> get_cache_config() const;
 
 protected:
+    virtual void finalize_cache_before_compile() {}
     enum class WeightState { Loading,
                              Finalizing,
                              Ready,

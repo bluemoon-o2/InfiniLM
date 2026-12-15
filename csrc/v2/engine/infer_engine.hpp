@@ -35,12 +35,15 @@ public:
         bool use_mla,
         const std::string &weight_load_mode,
         bool pre_transpose,
-        std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size);
+        std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size,
+        std::optional<size_t> cuda_graph_max_bs = std::nullopt, std::vector<size_t> prefill_graph_tokens = {}, bool padded_full = false);
 
     ~NativeServingEngine();
 
     void start();
     void close();
+    void configure_kv_budget(double fraction, size_t max_pages);
+    size_t kv_pages() const;
 
     void submit(
         std::string request_id,
@@ -58,6 +61,9 @@ public:
     std::unordered_map<std::string, double> stats() const;
 
 private:
+    void finalize_cache_before_compile() override;
+    double static_fraction_{};
+    size_t max_pages_{};
     Scheduler scheduler_;
     EventLoop loop_;
 };
